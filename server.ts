@@ -1724,8 +1724,12 @@ async function findSlugCwdForSid(sid: string, fallbackCwd: string): Promise<stri
       try {
         await stat(candidate);
         // 1) Идём от fallbackCwd вверх по parent'ам — ищем совпадение encode == slug.
-        for (let p = fallbackCwd; p && p !== "/"; p = dirname(p)) {
-          if (encodeSlug(p) === d) return p;
+        // Только абсолютный путь: у замороженной карточки cwd бывает "unknown", а
+        // dirname("unknown") = "." и dirname(".") = "." — вечный цикл вешал сервер (17.11).
+        if (fallbackCwd.startsWith("/")) {
+          for (let p = fallbackCwd; p && p !== "/"; p = dirname(p)) {
+            if (encodeSlug(p) === d) return p;
+          }
         }
         if (encodeSlug("/") === d) return "/";
         // 2) Fallback #1: cwd из первой user-записи jsonl (там правильный cwd
