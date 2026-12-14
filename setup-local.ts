@@ -111,11 +111,13 @@ mkdirSync(RUNTIME, { recursive: true });
 mkdirSync(join(RUNTIME, "icons"), { recursive: true });
 
 // Copy code + deps + release info + watchdog скрипты
-for (const f of ["server.ts", "package.json", "bun.lock", "setup-auth.ts", "RELEASE.json", "server-watchdog.sh", "tunnel-watchdog.sh"]) {
+for (const f of ["server.ts", "agents.ts", "package.json", "bun.lock", "setup-auth.ts", "RELEASE.json", "server-watchdog.sh", "tunnel-watchdog.sh"]) {
   const src = join(SRC, f);
   if (existsSync(src)) cpSync(src, join(RUNTIME, f));
 }
 cpSync(join(SRC, "node_modules"), join(RUNTIME, "node_modules"), { recursive: true });
+mkdirSync(join(RUNTIME, "tools"), { recursive: true });
+cpSync(join(SRC, "tools", "export-transcripts.ts"), join(RUNTIME, "tools", "export-transcripts.ts"));
 // Запомним путь к git-репо — сервер использует его для git pull при авто-обновлении.
 await Bun.write(join(RUNTIME, "repo-path.txt"), SRC);
 ok(`copied to ${RUNTIME}`);

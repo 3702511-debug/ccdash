@@ -1,8 +1,62 @@
 import { readdir, stat, mkdir, unlink, appendFile } from "node:fs/promises";
-import { existsSync, unlinkSync, statSync, cpSync, readFileSync } from "node:fs";
+import { existsSync, unlinkSync, statSync, cpSync, readFileSync, mkdirSync, renameSync } from "node:fs";
 import { homedir } from "node:os";
-import { join, dirname } from "node:path";
-import { randomBytes, createHmac } from "node:crypto";
+import { join, dirname, resolve } from "node:path";
+import { randomBytes, randomUUID, createHmac } from "node:crypto";
+import type { AgentKind } from "./agents";
+
+// v1.0.101 copies server.ts but neither of these files. Install them from the
+// checkout pulled by that updater before loading agents or starting post-setup.
+const agentsPath = join(import.meta.dir, "agents.ts");
+const archiveExporterPath = join(import.meta.dir, "tools", "export-transcripts.ts");
+for (const path of [archiveExporterPath, agentsPath]) {
+  if (existsSync(path)) continue;
+  const repo = readFileSync(join(import.meta.dir, "repo-path.txt"), "utf8").trim();
+  const source = path === agentsPath ? join(repo, "agents.ts") : join(repo, "tools", "export-transcripts.ts");
+  mkdirSync(dirname(path), { recursive: true });
+  const staged = path + "." + randomUUID() + ".tmp";
+  cpSync(source, staged);
+  renameSync(staged, path);
+}
+const {
+  AGENTS,
+  loadSessionAgents,
+  getSessionAgent,
+  getSessionAgentState,
+  getStandaloneSessions,
+  forgetSessionAgent,
+  setSessionAgentState,
+  rememberAgentResume,
+  prepareAgentResume,
+  resetSessionAgentToClaude,
+  isValidAgent,
+  findLiveExternalProcs,
+  verifyExternalTty,
+  readExternalMessages,
+  readExternalActivity,
+  switchAgentInTerminal,
+  switchKimiModel,
+  switchCodexModel,
+  getAgentModels,
+  getKimiSessionModel,
+  getKimiSessionInfo,
+  getCodexSessionInfo,
+  recordAgentEvent,
+  getClaudeEvents,
+  agentLaunchCommand,
+  automationAllowedIn,
+  checkAgentExecutable,
+  waitForAgentProcess,
+  observedAgentAutomation,
+  ensureAgentsMd,
+  syncSessionArchive,
+  newSessionArchiveMarker,
+  rememberAgyTranscript,
+  sendKimiStartupPrompt,
+  kimiArchivePrompt,
+} = await import(agentsPath) as typeof import("./agents");
+
+loadSessionAgents();
 
 const PROJECTS_DIR = join(homedir(), ".claude", "projects");
 const UPLOAD_DIR = "/tmp/cc-dashboard";
@@ -131,7 +185,7 @@ async function getSelfSessionId(): Promise<string> {
   return SELF_SESSION_AT_STARTUP;
 }
 
-type Status = "thinking" | "tool" | "waiting" | "idle" | "unknown";
+type Status = "thinking" | "tool" | "waiting" | "idle" | "unknown" | "attention";
 
 interface Session {
   pid: number;
@@ -146,6 +200,7 @@ interface Session {
   lastActivity: string;
   lastActivityRel: string;
   busySince?: string;
+  activityDetail?: string;
   inputTokens?: number;
   limitHit?: boolean;
   limitResetAt?: string;
@@ -153,6 +208,9 @@ interface Session {
   hasOpenQuestion?: boolean;
   openQuestion?: any;  // see OpenQuestion type below — declared later, so use 'any' here to avoid forward-ref
   model?: string;      // напр. "claude-opus-5" — модель которая обрабатывала последнее сообщение
+  effort?: string;     // thinking effort (напр. "low" | "high" | "max") для Kimi
+  agent?: AgentKind;   // активный CLI-агент в сессии ("claude" по умолчанию, или "kimi" / "agy" / "codex")
+  automation?: "pending" | "active" | "manual";
   // kid-dash интеграция: для сессий kid-dash (cwd содержит ~/.kid-dash/ или ~/Documents/клод/kid-dash/)
   // показываем баннер «ребёнок на уроке» и блокируем композер, пока child_active.
   kidDash?: { isChildChat: boolean; isBlocked: boolean; currentSubject: string | null; expectedEnd: string | null };
@@ -160,12 +218,26 @@ interface Session {
 
 interface SessionMeta {
   jsonlPath: string;
+  title?: string | null;
   tty: string | null;
   cwd: string;
   pid: number;
 }
 
 const sessionMeta = new Map<string, SessionMeta>();
+
+let archivingSessions = false;
+setInterval(async () => {
+  if (archivingSessions) return;
+  archivingSessions = true;
+  try {
+    for (const [sid, meta] of sessionMeta) {
+      if (!/^[0-9a-f-]{36}$/i.test(sid) || !meta.title || !meta.cwd.startsWith("/") || meta.pid < 1) continue;
+      try { await syncSessionArchive(sid, meta.title, meta.cwd, meta.jsonlPath); }
+      catch (error) { console.warn("[archive]", sid.slice(0, 8), error instanceof Error ? error.message : String(error)); }
+    }
+  } finally { archivingSessions = false; }
+}, 60_000);
 
 // Последняя модель, реально виденная в jsonl каждой сессии. Нужен, потому что окно
 // чтения readStatus фиксированное — ответ с полем model может выпасть за его край,
@@ -184,6 +256,14 @@ const lastKnownModel = new Map<string, { model: string; at: number }>();
 async function verifiedTty(sid: string): Promise<string | null> {
   const meta = sessionMeta.get(sid);
   if (!meta) return null;
+  if (getSessionAgent(sid) !== "claude") {
+    const extTty = await verifyExternalTty(sid);
+    if (extTty) {
+      sessionMeta.set(sid, { ...meta, tty: extTty });
+      return extTty;
+    }
+    return null;
+  }
   // Быстрый путь: pid из meta жив и сидит на том же tty — meta актуальна.
   if (meta.pid > 0 && meta.tty) {
     try {
@@ -1028,9 +1108,10 @@ function isKidChatSession(s: { cwd: string }): boolean {
 }
 
 async function snapshot(): Promise<Session[]> {
-  const [freshJsonls, pidInfos, tabTitles, selfId] = await Promise.all([
+  const [freshJsonls, pidInfos, extProcs, tabTitles, selfId] = await Promise.all([
     findAllFreshJsonls(),
     gatherPidInfos(),
+    findLiveExternalProcs(),
     getTabTitles(),
     getSelfSessionId(),
   ]);
@@ -1100,7 +1181,23 @@ async function snapshot(): Promise<Session[]> {
       // Bind: by sessionId (from claude metadata) first, then cwd, then tab-title.
       let bound = bindPid(sessionId, jsonlCwd, pidInfos);
       if (!bound) bound = bindPidByTitle(customTitle, pidInfos, tabTitles, sessionId);
+      // Если сессия переключена на другого CLI-агента (kimi / agy / codex) — ищем его живой процесс на tty.
+      let extState = getSessionAgentState(sessionId);
+      const rawExtHit = extState && extState.agent !== "claude"
+        ? extProcs.find(p => p.agent === extState.agent && ((extState.pid && p.pid === extState.pid) || (extState.tty && p.tty === extState.tty)))
+        : undefined;
+      if (bound?.tty && (bound.sessionId === sessionId || bound.resumeSid === sessionId) &&
+          !rawExtHit && extState && extState.agent !== "claude" && !restoringSessions.has(sessionId) &&
+          now - extState.switchedAtMs > 5000) {
+        resetSessionAgentToClaude(sessionId, bound.tty ?? null, jsonlCwd ?? bound.cwd ?? extState.cwd);
+        extState = getSessionAgentState(sessionId);
+      }
+      if (extState && extState.agent !== "claude") bound = null;
       if (bound) bound.used = true;
+      const extHit = !bound ? rawExtHit : undefined;
+      const activeAgent: AgentKind = bound ? "claude" : (extHit ? extHit.agent : (extState?.agent ?? "claude"));
+      const effectiveTty = bound?.tty ?? extHit?.tty ?? null;
+      const effectivePid = bound?.pid ?? extHit?.pid ?? -1;
 
       // Headless background process (например `claude --print` из run.py / launchd job):
       // нет TTY, нет /title — это рабочая лошадка, не интерактивный чат.
@@ -1111,20 +1208,21 @@ async function snapshot(): Promise<Session[]> {
       // these are historical session files whose process has already exited.
       // ИСКЛЮЧЕНИЕ: если у sid есть customTitle (юзер /rename'ил через дашборд),
       // не выбрасываем даже если старая — она «своя», должна оставаться на welcome-grid.
-      if (!bound && now - j.mtime > ORPHAN_MAX_AGE_MS && !customTitle) continue;
+      if (!bound && !extHit && now - j.mtime > ORPHAN_MAX_AGE_MS && !customTitle) continue;
 
-      const cwd = jsonlCwd ?? bound?.cwd ?? "unknown";
-      const tabTitle = bound?.tty ? tabTitles.get(bound.tty) ?? null : null;
+      const cwd = (activeAgent !== "claude" ? extState?.cwd : undefined) ?? jsonlCwd ?? bound?.cwd ?? "unknown";
+      const tabTitle = effectiveTty ? tabTitles.get(effectiveTty) ?? null : null;
       // Title precedence: customTitle (jsonl, /rename) > metadata name (/title) > tab title > nothing
-      const title = customTitle ?? (bound?.name || null) ?? tabTitle;
+      const title = customTitle ?? extState?.dashboardTitle ?? (bound?.name || null) ?? tabTitle;
       sessions.push({
-        pid: bound?.pid ?? -1,
+        pid: effectivePid,
         sessionId,
         title,
         cwd,
         cwdLabel: cwd.replace(homedir(), "~"),
-        tty: bound?.tty ?? null,
-        isDesktop: bound ? bound.isDesktop : true,
+        tty: effectiveTty,
+        isDesktop: bound ? bound.isDesktop : !effectiveTty,
+        agent: activeAgent,
         isSelf: selfId !== "" && sessionId === selfId,
         // Status: реальный live-статус от самого claude (если есть) → надёжнее эвристик.
         // claude пишет "busy" когда обрабатывает / отвечает, "idle" когда ждёт пользователя.
@@ -1159,16 +1257,31 @@ async function snapshot(): Promise<Session[]> {
         // он нужен при restore/wake чтобы поднять сессию с нужной моделью (--model).
         model: (() => {
           const ov = sessionModelOverride.get(sessionId);
-          if (ov && ov.at > (st.modelAt ?? 0)) return ov.model;
+          if (activeAgent === "kimi" && extState) {
+            if (ov && ov.at > extState.switchedAtMs && !ov.model.startsWith("claude-")) return ov.model;
+            return getKimiSessionModel(extState);
+          }
+          if (activeAgent === "codex" && extState) {
+            return getCodexSessionInfo(extState).model;
+          }
+          if (activeAgent !== "claude" && extState) {
+            if (ov && ov.at > extState.switchedAtMs && !ov.model.startsWith("claude-")) return ov.model;
+            return undefined;
+          }
+          if (ov && ov.at > (st.modelAt ?? 0) && ov.model.startsWith("claude-")) return ov.model;
           return st.model;
         })(),
+        effort: activeAgent === "kimi" && extState
+          ? getKimiSessionInfo(extState).effort
+          : (activeAgent === "codex" && extState ? getCodexSessionInfo(extState).effort : undefined),
       });
 
       sessionMeta.set(sessionId, {
         jsonlPath: j.path,
-        tty: bound?.tty ?? null,
+        title,
+        tty: effectiveTty,
         cwd,
-        pid: bound?.pid ?? -1,
+        pid: effectivePid,
       });
     } catch (e) {
       console.error(`session ${j.path}:`, e);
@@ -1181,6 +1294,27 @@ async function snapshot(): Promise<Session[]> {
   //    Skip processes whose sessionId УЖЕ привязан к карточке (split-brain: Claude.app + Terminal
   //    запущены параллельно для одного sessionId — показывать только основную, без дубля).
   const boundSessionIds = new Set(sessions.map(s => s.sessionId));
+  for (const [sid, state] of getStandaloneSessions()) {
+    if (boundSessionIds.has(sid)) continue;
+    const external = state.agent !== "claude"
+      ? extProcs.find(p => p.agent === state.agent && (p.pid === state.pid || p.tty === state.tty))
+      : undefined;
+    const claude = state.agent === "claude"
+      ? pidInfos.find(p => p.tty && (p.sessionId === sid || p.resumeSid === sid || p.pid === state.pid))
+      : undefined;
+    if (claude) claude.used = true;
+    const pid = external?.pid ?? claude?.pid ?? -1;
+    const tty = external?.tty ?? claude?.tty ?? null;
+    const { model, effort } = state.agent === "codex" ? getCodexSessionInfo(state)
+      : state.agent === "kimi" ? getKimiSessionInfo(state) : {};
+    const title = state.dashboardTitle ?? null;
+    sessions.push({
+      sessionId: sid, title, pid, tty, cwd: state.cwd, cwdLabel: state.cwd.replace(homedir(), "~"),
+      isDesktop: false, isSelf: false, agent: state.agent, status: pid > 0 ? "waiting" : "idle",
+      lastActivity: state.switchedAt, lastActivityRel: relTime(state.switchedAt), model, effort,
+    });
+    sessionMeta.set(sid, { jsonlPath: "", title, pid, tty, cwd: state.cwd });
+  }
   for (const p of pidInfos) {
     if (p.used) continue;
     if (!p.tty) continue;
@@ -1222,13 +1356,29 @@ async function snapshot(): Promise<Session[]> {
   // (вида «· Enchanting… (NNs · ↓ X tokens · …)»), значит claude закончил, status → waiting.
   // Это покрывает gap'ы jsonl-эвристики (например свежий tool_result, но claude уже завершил).
   try {
+    for (const s of sessions) {
+      if (!s.agent || s.agent === "claude") continue;
+      const state = getSessionAgentState(s.sessionId);
+      const activity = state && s.tty ? readExternalActivity(state) : undefined;
+      s.status = activity?.status ?? (s.tty ? "unknown" : "idle");
+      s.busySince = activity?.busySince;
+      s.activityDetail = activity?.detail;
+      if (activity?.lastActivity) {
+        s.lastActivity = activity.lastActivity;
+        s.lastActivityRel = relTime(activity.lastActivity);
+      }
+      s.inputTokens = undefined;
+      s.limitHit = undefined;
+      s.limitResetAt = undefined;
+      s.hasOpenQuestion = false;
+    }
     // Selective scrape: AppleScript только для активных tty (status thinking/tool/waiting).
     // idle/unknown сессии — пропускаем, у них нет модалов и нет spinner'а.
     // Это снижает нагрузку с ~15 tabs scrape до 2-3 на типичный snapshot.
     const ttysToScrape = new Set<string>();
     for (const s of sessions) {
       if (!s.tty) continue;
-      if (s.status === "thinking" || s.status === "tool" || s.status === "waiting") {
+      if (s.status === "thinking" || s.status === "tool" || s.status === "waiting" || (s.agent && s.agent !== "claude")) {
         ttysToScrape.add(s.tty);
       }
     }
@@ -1236,12 +1386,19 @@ async function snapshot(): Promise<Session[]> {
     for (const s of sessions) {
       if (!s.tty) continue;
       const text = all.get(s.tty);
+      const agentState = getSessionAgentState(s.sessionId);
+      const observed = observedAgentAutomation(agentState ?? { agent: "claude" }, text);
+      if (observed !== undefined || agentState?.launchedAtMs) {
+        s.automation = observed === undefined ? "pending" : observed ? "active" : "manual";
+      }
       if (!text) continue;
       if (!s.hasOpenQuestion) {
         const q = parseTuiModal(text);
         if (q) {
           s.hasOpenQuestion = true;
           s.openQuestion = q;
+          if (s.agent && s.agent !== "claude") s.status = "attention";
+          else if (s.status === "idle" || s.status === "unknown") s.status = "waiting";
         }
       }
       // Spinner-override УБРАН: claude metadata теперь source of truth для статуса,
@@ -1349,9 +1506,13 @@ interface OpenQuestion {
   // Внутри multi-tab — финальный экран подтверждения («Review your answers / Submit answers / Cancel»).
   // Dashboard рендерит кнопку «Отправить ответы».
   isSubmitReview?: boolean;
+  // 1-based позиция опции, на которой сейчас стоит TUI-курсор (› / ❯ / ▸ / → / ▶)
+  selectedIdx?: number;
+  modalKind?: "claude" | "kimi-question" | "kimi-question-submit" | "kimi-approval" | "codex" | "codex-question";
+  kimiAutoSubmit?: boolean;
 }
 interface Message {
-  role: "user" | "assistant" | "tool" | "question";
+  role: "user" | "assistant" | "progress" | "tool" | "question";
   text: string;
   ts: string;
   question?: OpenQuestion;
@@ -1424,7 +1585,7 @@ async function readMessages(jsonlPath: string, limitBytes = 256 * 1024): Promise
           // <local-command-*>, <command-*> обёртки; если после стрипа пусто ИЛИ остался голый
           // /model|/rename — пропускаем запись целиком. Юзер видит результат (label / title), не команду.
           const cleaned = stripNoise(content);
-          if (!cleaned || /^\s*\/(model|rename)\b/i.test(cleaned)) continue;
+          if (!cleaned || /^\s*\/(model|rename|exit)\b/i.test(cleaned)) continue;
           messages.push({ role: "user", text: cleaned, ts });
         } else if (Array.isArray(content)) {
           const texts: string[] = [];
@@ -1631,43 +1792,28 @@ end run`;
 // cwdArg приходит УЖЕ shell-escaped (\ перед пробелами, кавычками, кириллицей передаётся as-is).
 // AppleScript `quoted form of` ломается на кириллице (macOS bug), поэтому квотирование делаем на Bun-стороне.
 const RESTORE_SCRIPT_TERMINAL = `on run argv
-  set cwdEscaped to item 1 of argv
-  set sidArg to item 2 of argv
-  set titleArg to ""
-  if (count of argv) >= 3 then set titleArg to item 3 of argv
-  set modelArg to ""
-  if (count of argv) >= 4 then set modelArg to item 4 of argv
-  set cmd to "cd " & cwdEscaped & " && claude --resume " & sidArg & " --permission-mode auto"
-  if modelArg is not "" then set cmd to cmd & " --model " & modelArg
+  set cmd to item 1 of argv
+  set showWindow to ((item 2 of argv) is "show")
   tell application "Terminal"
     set newTab to do script cmd
-    if titleArg is not "" then
-      delay 8
-      do script "/rename " & titleArg in newTab
-      delay 0.2
-      do script "" in newTab
-    end if
+    set sessionTty to tty of newTab
+    if showWindow then activate
   end tell
-  delay 0.5
-  try
-    tell application "System Events" to set visible of process "Terminal" to false
-  end try
-  return "ok"
+  if not showWindow then
+    delay 0.5
+    try
+      tell application "System Events" to set visible of process "Terminal" to false
+    end try
+  end if
+  return sessionTty
 end run`;
 
 // iTerm2 версия: ВАЖНО — `create tab with default profile command "..."` вешает AppleScript
 // с -1712 (AppleEvent timeout). Двухшаговый подход (create tab БЕЗ command, потом write text)
 // работает моментально.
-// /rename шлём через write text — iTerm2 не имеет `do script in newTab`, но write text — эквивалент stdin.
 const RESTORE_SCRIPT_ITERM = `on run argv
-  set cwdEscaped to item 1 of argv
-  set sidArg to item 2 of argv
-  set titleArg to ""
-  if (count of argv) >= 3 then set titleArg to item 3 of argv
-  set modelArg to ""
-  if (count of argv) >= 4 then set modelArg to item 4 of argv
-  set cmd to "cd " & cwdEscaped & " && claude --resume " & sidArg & " --permission-mode auto"
-  if modelArg is not "" then set cmd to cmd & " --model " & modelArg
+  set cmd to item 1 of argv
+  set showWindow to ((item 2 of argv) is "show")
   tell application "iTerm"
     if (count of windows) = 0 then
       set newWindow to create window with default profile
@@ -1678,19 +1824,17 @@ const RESTORE_SCRIPT_ITERM = `on run argv
       end tell
       set newSession to current session of current tab of current window
     end if
+    set sessionTty to tty of newSession
     tell newSession to write text cmd
-    if titleArg is not "" then
-      delay 8
-      tell newSession to write text "/rename " & titleArg
-      delay 0.2
-      tell newSession to write text ""
-    end if
+    if showWindow then activate
   end tell
-  delay 0.5
-  try
-    tell application "System Events" to set visible of process "iTerm2" to false
-  end try
-  return "ok"
+  if not showWindow then
+    delay 0.5
+    try
+      tell application "System Events" to set visible of process "iTerm2" to false
+    end try
+  end if
+  return sessionTty
 end run`;
 
 function restoreScript(): string {
@@ -1763,33 +1907,109 @@ async function findSlugCwdForSid(sid: string, fallbackCwd: string): Promise<stri
   return fallbackCwd;
 }
 
-async function restoreSession(sessionId: string, cwd: string, title?: string): Promise<{ ok: boolean; error?: string }> {
+const restoringSessions = new Set<string>();
+const closingSessions = new Set<string>();
+const switchingSessions = new Set<string>();
+
+async function restoreSession(sessionId: string, cwd: string, title?: string, forceClaude = false): Promise<{ ok: boolean; error?: string }> {
+  if (closingSessions.has(sessionId)) return { ok: false, error: "Сессия ещё закрывается" };
+  if (switchingSessions.has(sessionId)) return { ok: false, error: "Агент переключается" };
+  if (restoringSessions.has(sessionId)) return { ok: false, error: "Сессия уже запускается" };
+  restoringSessions.add(sessionId);
+  try {
+    const state = getSessionAgentState(sessionId);
+    if (!forceClaude && state && state.agent !== "claude") {
+      if (await verifyExternalTty(sessionId)) return { ok: false, error: "Сессия уже открыта" };
+      const meta = sessionMeta.get(sessionId);
+      const override = sessionModelOverride.get(sessionId);
+      const model = override && override.at > state.switchedAtMs ? override.model : undefined;
+      const launch = await prepareAgentResume(sessionId, title ?? "", meta?.jsonlPath ?? "", model);
+      const launchedAtMs = Date.now();
+      const tty = await openRestoreTab(launch.command);
+      for (let attempt = 0; attempt < 20; attempt++) {
+        const live = (await findLiveExternalProcs()).find(proc => proc.tty === tty && proc.agent === state.agent);
+        if (live) {
+          setSessionAgentState(sessionId, {
+            ...state, tty, pid: live.pid, handoffPath: launch.handoffPath, launchedAtMs,
+            resume: state.agent === "agy" ? state.resume : undefined,
+          });
+          if (state.agent === "agy" && !state.resume?.sessionId) {
+            recordAgentEvent(sessionId, "Antigravity запущен с файлом передачи: ID предыдущей переписки не найден");
+          }
+          return { ok: true };
+        }
+        await Bun.sleep(250);
+      }
+      return { ok: false, error: `${AGENTS[state.agent].label} не запустился. Подробности во вкладке терминала` };
+    }
+    return await restoreClaudeSession(sessionId, cwd, title);
+  } catch (error) {
+    return { ok: false, error: error instanceof Error ? error.message : String(error) };
+  } finally {
+    restoringSessions.delete(sessionId);
+  }
+}
+
+async function exitAntigravity(tty: string): Promise<string | undefined> {
+  const result = await controlTerminal(tty, "send", "/exit");
+  if (result.stderr || result.result === "none") return;
+  for (let attempt = 0; attempt < 12; attempt++) {
+    if (!(await findLiveExternalProcs()).some(proc => proc.tty === tty && proc.agent === "agy")) {
+      tuiContentsCache.at = 0;
+      const contents = (await readAllTerminalContents(new Set([tty]))).get(tty) ?? "";
+      return [...contents.matchAll(/^\s*agy\s+--conversation(?:=|\s+)([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\s*$/gim)].at(-1)?.[1];
+    }
+    await Bun.sleep(200);
+  }
+}
+
+async function restoreClaudeSession(sessionId: string, cwd: string, title?: string): Promise<{ ok: boolean; error?: string }> {
   // Найти правильный slug-cwd для этого sid (jsonl может лежать не в browser'ном cwd).
   const slugCwd = await findSlugCwdForSid(sessionId, cwd);
   // Экранируем в bash (не через AppleScript `quoted form of` — оно ломается на кириллице).
-  const cwdEscaped = shellEscape(slugCwd);
-  const args = ["osascript", "-e", restoreScript(), "--", cwdEscaped, sessionId];
-  // title обязателен как 3-й аргумент, если хотим передать 4-м модель — иначе AppleScript
-  // сдвинет позиции. Пустая строка = «не переименовывать».
-  const savedModel = sessionModelOverride.get(sessionId)?.model ?? "";
-  if ((title && title.trim()) || savedModel) args.push(title?.trim() ?? "");
+  const knownJsonl = join(PROJECTS_DIR, encodeSlug(slugCwd), sessionId + ".jsonl");
+  const jsonlPath = sessionMeta.get(sessionId)?.jsonlPath || (existsSync(knownJsonl) ? knownJsonl : undefined);
+  const last = jsonlPath ? await readStatus(jsonlPath) : null;
+  const savedModel = claudeResumeModel(sessionId, last);
   // Поднимаем сессию с той моделью которую юзер выбрал в дашборде — без --model claude
   // возьмёт дефолт из settings.json и выбор потеряется при каждом wake/restore.
-  if (savedModel && /^claude-[a-z0-9.-]+$/.test(savedModel)) args.push(savedModel);
+  const isNewStandalone = !jsonlPath && getSessionAgentState(sessionId)?.standalone;
+  const command = agentLaunchCommand("claude", slugCwd, {
+    sessionId: isNewStandalone ? undefined : sessionId,
+    newClaudeId: isNewStandalone ? sessionId : undefined,
+    title: title?.replace(/[\r\n]/g, "").trim().slice(0, 80),
+    model: savedModel && /^claude-[a-z0-9.-]+$/.test(savedModel) ? savedModel : undefined,
+  });
+  await openRestoreTab(command);
+  requestTabReap(30 * 1000);
+  return { ok: true };
+}
+
+function claudeResumeModel(sessionId: string, last: StatusInfo | null): string | undefined {
+  const saved = sessionModelOverride.get(sessionId);
+  return saved?.model.startsWith("claude-") && saved.at >= (last?.modelAt ?? 0)
+    ? saved.model : last?.model;
+}
+
+async function openRestoreTab(command: string, showWindow = false): Promise<string> {
+  const args = ["osascript", "-e", restoreScript(), "--", command, showWindow ? "show" : ""];
   const proc = Bun.spawn(args, {
     stdout: "pipe",
     stderr: "pipe",
   });
-  const [out, err] = await Promise.all([
-    new Response(proc.stdout).text(),
-    new Response(proc.stderr).text(),
-  ]);
-  await proc.exited;
-  const stderr = err.trim();
-  console.log(`[restore sid=${sessionId.slice(0, 8)} slug-cwd=${slugCwd}] out="${out.trim()}" stderr="${stderr}"`);
-  if (stderr) return { ok: false, error: stderr };
-  requestTabReap(30 * 1000);  // старая вкладка разбуженной сессии осталась висеть
-  return { ok: true };
+  const timer = setTimeout(() => proc.kill(), 15000);
+  try {
+    const [out, err, exitCode] = await Promise.all([
+      new Response(proc.stdout).text(),
+      new Response(proc.stderr).text(),
+      proc.exited,
+    ]);
+    const tty = out.trim().match(/^\/dev\/(ttys\d+)$/)?.[1];
+    if (exitCode !== 0 || !tty) throw new Error(err.trim() || "Не удалось открыть вкладку терминала");
+    return tty;
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 // Отправка реальных нажатий клавиш в TUI-модал (AskUserQuestion и т.п.) — paste не работает,
@@ -1949,46 +2169,111 @@ return acc`;
 //   Enter to select | ↑/↓ to navigate | Esc to cancel
 function parseTuiModal(text: string): OpenQuestion | null {
   if (!text) return null;
-  // Допустимые маркеры модала:
-  //   - стандартный: «Enter to select · ↑/↓ to navigate · Esc to cancel»
-  //   - Submit Review (без нижней нав-строки): «Ready to submit your answers?» + «Submit answers / Cancel»
-  const hasStandardMarker = /Enter to select|to navigate|Esc to cancel/i.test(text);
+  const MODAL_FOOTER_RE = /Enter to (?:select|confirm|submit|choose|continue)|Press enter to (?:confirm|select|submit|continue)|tab to add notes|to navigate|Esc to (?:cancel|reject|dismiss|interrupt)|↑\/?↓\s*(?:select|navigate)|↵\s*(?:choose|confirm|save|submit)|\besc\s+cancel\b/i;
   const hasSubmitReview = /Ready to submit your answers/i.test(text) && /Submit answers/i.test(text);
-  if (!hasStandardMarker && !hasSubmitReview) return null;
   const rawLines = text.split(/\r?\n/);
-  let markerIdx = -1;
-  for (let i = rawLines.length - 1; i >= 0; i--) {
-    if (/Enter to select|to navigate/i.test(rawLines[i])) { markerIdx = i; break; }
+  const trustLines = rawLines.map(line => line.trim()).filter(Boolean);
+  if (/^(?:auto|default|plan|accept.edits)\s*·\s*\S/i.test(trustLines.at(-1) ?? "")) trustLines.pop();
+  const [trustQuestion, trustDetail, yes, no, trustFooter] = trustLines.slice(-5);
+  if (/^Do you trust the contents of this project\?$/i.test(trustQuestion ?? "") &&
+      /^Antigravity CLI requires permission/i.test(trustDetail ?? "") &&
+      /^(?:>\s*)?Yes, I trust this folder$/i.test(yes ?? "") &&
+      /^(?:>\s*)?No, exit$/i.test(no ?? "") && /Navigate · enter Confirm$/i.test(trustFooter ?? "")) {
+    return {
+      toolUseId: "tui-agy-project-trust",
+      question: "Доверять этой рабочей папке в Antigravity?",
+      multiSelect: false,
+      options: [{ label: "Да, доверять папке", tuiNum: 1 }, { label: "Нет, выйти", tuiNum: 2 }],
+      answered: false,
+      selectedIdx: no.startsWith(">") ? 2 : 1,
+    };
   }
+  const isSeparator = (l: string) => /^[─━═║│┃╮╭╯╰┌┐└┘╲╱]+$/.test(l);
+  const optionRe = /^([›❯>●▸▶→])?\s*(?:\[(\d+)\]|(\d+)[.)])\s+(.+?)\s*$/;
+  const idleOrTurnBelowRe = /^(?:[❯›>](?:\s*|\s+Ask Codex.*|\s+Type a message.*)$|✔\s+You approved|✗\s+You |▸?\s*Worked for \d+)/i;
+
+  let markerIdx = -1;
+  let markerLineText = "";
+  let nonEmptyBelow = 0;
+  let sawIdleBelow = false;
+  for (let i = rawLines.length - 1; i >= 0; i--) {
+    const trimmed = rawLines[i].replace(/\u00a0/g, " ").trim();
+    if (!trimmed) continue;
+    if (isSeparator(trimmed)) continue;
+    const unboxed = trimmed.replace(/^[│┃]\s*|\s*[│┃]$/g, "").trim();
+    if (MODAL_FOOTER_RE.test(trimmed)) {
+      if (!sawIdleBelow && nonEmptyBelow <= 8) {
+        markerIdx = i;
+        markerLineText = trimmed;
+      }
+      break;
+    }
+    if (idleOrTurnBelowRe.test(unboxed)) {
+      sawIdleBelow = true;
+      break;
+    }
+    nonEmptyBelow++;
+    if (nonEmptyBelow > 12) break;
+  }
+
   // Submit Review screen — нав-маркера нет, используем последнюю строку с опцией «2. Cancel» как anchor
-  if (markerIdx < 0 && hasSubmitReview) {
+  if (markerIdx < 0 && hasSubmitReview && !sawIdleBelow) {
     for (let i = rawLines.length - 1; i >= 0; i--) {
       if (/^\s*2\.\s+Cancel\s*$/i.test(rawLines[i])) { markerIdx = i + 1; break; }
     }
   }
+
+  // Fallback для TUI-меню без текстовой футер-подсказки (например Antigravity / Kimi с курсором ›/❯/▸/▶/→ у опции внизу экрана)
+  if (markerIdx < 0 && !sawIdleBelow) {
+    let seenNonEmpty = 0;
+    let lastOptIdx = -1;
+    let sawActiveCursor = false;
+    let optCount = 0;
+    for (let i = rawLines.length - 1; i >= 0; i--) {
+      const trimmed = rawLines[i].replace(/\u00a0/g, " ").trim();
+      if (!trimmed || isSeparator(trimmed)) continue;
+      const unboxed = trimmed.replace(/^[│┃]\s*|\s*[│┃]$/g, "").trim();
+      if (idleOrTurnBelowRe.test(unboxed)) break;
+      const om = optionRe.exec(trimmed);
+      if (om) {
+        if (lastOptIdx < 0) lastOptIdx = i;
+        optCount++;
+        const optNum = parseInt(om[2] || om[3], 10);
+        if (om[1] && /[›❯▸▶→]/.test(om[1])) sawActiveCursor = true;
+        if (optNum === 1) break;
+        continue;
+      }
+      if (lastOptIdx >= 0) break;
+      seenNonEmpty++;
+      if (seenNonEmpty > 5) break;
+    }
+    if (lastOptIdx >= 0 && optCount >= 2 && sawActiveCursor) {
+      markerIdx = lastOptIdx + 1;
+    }
+  }
   if (markerIdx < 0) return null;
 
-  const optionRe = /^[›❯>]?\s*(\d+)\.\s+(.+?)\s*$/;
-  const isSeparator = (l: string) => /^[─━═║│┃╮╭╯╰┌┐└┘╲╱]+$/.test(l);
-
-  // Pass 1: найти все строки опций над маркером (в обратном порядке)
+  // Pass 1: найти все строки опций над маркером (в обратном порядке, останавливаемся на «1.» / «[1]»)
   const optionLineIndices: number[] = [];
   let firstOptLine = -1;
-  for (let i = markerIdx - 1; i >= 0 && i > markerIdx - 80; i--) {
+  let sawBracketOpt = false;
+  for (let i = markerIdx - 1; i >= 0 && i > markerIdx - 60; i--) {
     const trimmed = rawLines[i].trim();
     if (!trimmed) continue;
     if (isSeparator(trimmed)) continue;
-    if (optionRe.test(trimmed)) {
+    const om = optionRe.exec(trimmed);
+    if (om) {
       optionLineIndices.unshift(i);
       firstOptLine = i;
+      if (om[2]) sawBracketOpt = true;
+      const optNum = parseInt(om[2] || om[3], 10);
+      if (optNum === 1) break;
       continue;
     }
     if (optionLineIndices.length > 0) {
-      // Не опция и не разделитель — описание или конец блока
       const rawLine = rawLines[i];
       const leading = rawLine.length - rawLine.replace(/^\s+/, "").length;
       const firstCh = trimmed.charAt(0);
-      // ВАЖНО: /[а-я]/i без флага /u в JS НЕ case-folds Кириллицу, поэтому явно перечисляем оба регистра
       const looksDesc = leading >= 4 || /[a-zA-Zа-яА-ЯёЁ]/.test(firstCh);
       if (looksDesc) continue;
       break;
@@ -1996,8 +2281,8 @@ function parseTuiModal(text: string): OpenQuestion | null {
   }
   if (optionLineIndices.length < 1) return null;
 
-  // Pass 2: для каждой опции собрать label + description (отступленные строки до следующей опции)
-  const opts: { num: number; label: string; description?: string }[] = [];
+  // Pass 2: для каждой опции собрать label + description + признак активного курсора
+  const opts: { num: number; label: string; description?: string; hasCursor?: boolean }[] = [];
   for (let k = 0; k < optionLineIndices.length; k++) {
     const optIdx = optionLineIndices[k];
     const nextOptIdx = (k + 1 < optionLineIndices.length) ? optionLineIndices[k + 1] : markerIdx;
@@ -2005,93 +2290,175 @@ function parseTuiModal(text: string): OpenQuestion | null {
     if (!labelMatch) continue;
     const descLines: string[] = [];
     for (let j = optIdx + 1; j < nextOptIdx; j++) {
-      const raw = rawLines[j];
-      const trimmed = raw.trim();
+      const trimmed = rawLines[j].trim();
       if (!trimmed) continue;
       if (isSeparator(trimmed)) continue;
       descLines.push(trimmed);
     }
-    // Чистим чекбокс-префикс «[ ]» / «[✔]» / «[✓]» и лидирующий ❯ (выбор-маркер)
-    const cleanedLabel = labelMatch[2]
-      .replace(/^[›❯>]\s*/, "")
+    const cleanedLabel = labelMatch[4]
+      .replace(/^[›❯>●▸▶→]\s*/, "")
       .replace(/^\[[\s✔☑✓☐x✗]\]\s*/u, "")
       .trim();
     opts.push({
-      num: parseInt(labelMatch[1], 10),
+      num: parseInt(labelMatch[2] || labelMatch[3], 10),
       label: cleanedLabel,
       description: descLines.join(" ").trim() || undefined,
+      hasCursor: !!labelMatch[1],
     });
   }
 
-  // «Chat about this» — TUI escape hatch (выход из модала без ответа), всегда отбрасываем.
-  // «Type something» — это free-text option, оставляем но помечаем isFreeText=true, чтобы фронт показал input.
+  const isCodexQuestionFooter = /tab to add notes|enter to submit answer|esc to interrupt/i.test(markerLineText);
+  const isKimiApprovalFooter = /↑\/↓\s*select\s*·.*↵\s*confirm|Type feedback\s*·\s*↵\s*submit/i.test(markerLineText);
+  const isKimiQuestionFooter = !isKimiApprovalFooter && /↵\s*(?:choose|confirm|save)|tab switch\s+esc cancel/i.test(markerLineText);
+  let modalKind: OpenQuestion["modalKind"] = isCodexQuestionFooter
+    ? "codex-question"
+    : (isKimiApprovalFooter
+        ? "kimi-approval"
+        : ((sawBracketOpt || isKimiQuestionFooter)
+            ? (/1\/2\s+choose.*↵\s*confirm/i.test(markerLineText) ? "kimi-question-submit" : "kimi-question")
+            : undefined));
+
   const filtered = opts
     .filter(o => !/^Chat about this$/i.test(o.label))
-    .map(o => /^Type something\.?$/i.test(o.label) ? { ...o, label: "Свой вариант…", isFreeText: true } : o);
+    .map(o => {
+      let lbl = o.label;
+      let desc = o.description;
+      if (modalKind === "codex-question" && !desc) {
+        const twoCol = lbl.match(/^(.+?)\s{2,}(.+)$/);
+        if (twoCol) {
+          lbl = twoCol[1].trim();
+          desc = twoCol[2].trim();
+        }
+      }
+      const next = { ...o, label: lbl, description: desc };
+      if (/^Type something\.?$/i.test(lbl)) return { ...next, label: "Свой вариант…", isFreeText: true };
+      if ((modalKind === "kimi-question") && /^Other$/i.test(lbl)) return { ...next, label: "Свой вариант (Other)…", isFreeText: true };
+      if ((modalKind === "codex-question") && /^None of the above$/i.test(lbl)) return { ...next, isFreeText: true };
+      if (/^(?:Reject with feedback|Revise)$/i.test(lbl)) return { ...next, isFreeText: true };
+      return next;
+    });
   if (filtered.length < 1) return null;
 
-  // Поднимаемся выше firstOptLine — ищем сам вопрос (приоритет строкам, заканчивающимся на ?),
-  // потом header. Пропускаем сильно отступленные строки (это описания опций при испорченном дисплее).
-  let question = "";
-  let questionFallback = "";
-  let questionLineIdx = -1;
-  for (let i = firstOptLine - 1; i >= 0 && i > firstOptLine - 25; i--) {
-    const rawLine = rawLines[i];
-    const cleaned = rawLine.replace(/^[\s│┃╮╭]+|[\s│┃╯╰]+$/g, "").trim();
-    if (!cleaned) {
-      if (question || questionFallback) {
-        if (rawLines[i-1] && rawLines[i-1].trim()) continue;  // одна пустая ОК
-        break;
-      }
-      continue;
+  const cursorPos = filtered.findIndex(o => o.hasCursor);
+  const selectedIdx = cursorPos >= 0 ? cursorPos + 1 : 1;
+
+  // Pass 3a: проверяем, не блок ли это запроса разрешения на команду/правку/права (Codex / Kimi ApprovalPanel / Claude / Agy)
+  const APPROVAL_TITLE_RE = /^(?:Would you like to .+\?|Allow .+\?|Approve .+\?|Do you want to (?:run|execute|make|allow|grant|proceed|apply|edit|delete|create).*\?|Run (?:the following )?command\??|Apply (?:these )?changes\??)$/i;
+  const KIMI_APPROVAL_HEAD_RE = /^▶\s+(.+)$/;
+  const turnBoundaryRe = /^(?:[•●✔✗▸]\s+(?:Worked for|You approved|You did not|Ran |\d+ tool calls)|[›❯]\s+\S)/i;
+  let approvalTitleIdx = -1;
+  let approvalTitle = "";
+  for (let i = firstOptLine - 1; i >= 0 && i > firstOptLine - 55; i--) {
+    const cleaned = rawLines[i].replace(/^[\s│┃╮╭]+|[\s│┃╯╰]+$/g, "").trim();
+    if (!cleaned || isSeparator(cleaned)) continue;
+    if (turnBoundaryRe.test(cleaned)) break;
+    const kimiHead = KIMI_APPROVAL_HEAD_RE.exec(cleaned);
+    if (kimiHead) {
+      approvalTitleIdx = i;
+      approvalTitle = kimiHead[1].trim();
+      modalKind = "kimi-approval";
+      break;
     }
-    if (isSeparator(cleaned)) continue;
-    // Пропускаем сильно отступленные строки — это «описание» опций, могло «выехать» в зону вопроса при кривом дисплее
-    const leading = rawLine.length - rawLine.replace(/^\s+/, "").length;
-    if (leading >= 4) continue;
-    if (cleaned.endsWith("?") && !question) {
-      question = cleaned;
-      questionLineIdx = i;
-      break;  // вопрос найден, дальше идём искать header
-    }
-    if (!questionFallback) {
-      questionFallback = cleaned;
-      questionLineIdx = i;
+    if (APPROVAL_TITLE_RE.test(cleaned)) {
+      approvalTitleIdx = i;
+      approvalTitle = cleaned;
+      if (!modalKind) modalKind = "codex";
+      break;
     }
   }
-  if (!question) question = questionFallback;
-  if (!question) return null;
-  // Header — выше вопроса, обычно короткая строка с чекбоксом ☐
+
+  let question = "";
   let header: string | undefined;
   let isMultiTab = false;
-  for (let i = questionLineIdx - 1; i >= 0 && i > questionLineIdx - 10; i--) {
-    const cleaned = rawLines[i].replace(/^[\s│┃╮╭]+|[\s│┃╯╰]+$/g, "").trim();
-    if (!cleaned) continue;
-    if (isSeparator(cleaned)) continue;
-    // Multi-tab detection: header вида «← ☐ Tab1 ☐ Tab2 ✔ Submit →»
-    // Признаки: ←/→ стрелки навигации ИЛИ ≥2 чекбоксов в одной строке, ИЛИ Submit в строке
-    const hasNavArrows = /[←→]/.test(cleaned);
-    const checkboxCount = (cleaned.match(/[☐☑✓✗▢▣]/g) || []).length;
-    const hasSubmit = /\bSubmit\b/i.test(cleaned);
-    if (hasNavArrows || checkboxCount >= 2 || hasSubmit) {
-      isMultiTab = true;
-      // Берём весь header как есть (для отображения в UI)
-      header = cleaned;
-    } else {
-      const dehead = cleaned.replace(/^[☐☑✓✗▢▣◯◉●○]\s*/, "").trim();
-      if (dehead && dehead.length <= 60 && !dehead.endsWith("?")) {
-        header = dehead;
+  let kimiAutoSubmit: boolean | undefined;
+
+  if (approvalTitleIdx >= 0) {
+    let envVal = "";
+    let reasonVal = "";
+    const detailLines: string[] = [];
+    for (let j = approvalTitleIdx + 1; j < firstOptLine; j++) {
+      const stripped = rawLines[j].replace(/^[\s│┃]{0,2}/, "").replace(/[\s│┃]+$/, "");
+      const t = stripped.trim();
+      if (isSeparator(t)) continue;
+      const envM = t.match(/^Environment:\s*(.+)$/i);
+      if (envM && detailLines.length === 0) { envVal = envM[1].trim(); continue; }
+      const reasonM = t.match(/^Reason:\s*(.+)$/i);
+      if (reasonM && detailLines.length === 0) { reasonVal = reasonM[1].trim(); continue; }
+      if (!t && detailLines.length === 0) continue;
+      detailLines.push(stripped);
+    }
+    while (detailLines.length > 0 && !detailLines[detailLines.length - 1].trim()) detailLines.pop();
+    header = envVal ? `Запрос разрешения · ${envVal}` : "Запрос разрешения";
+    question = reasonVal ? `${approvalTitle}\n${reasonVal}` : approvalTitle;
+    if (detailLines.length > 0) {
+      question += "\n\n```sh\n" + detailLines.join("\n") + "\n```";
+    }
+  } else {
+    // Pass 3b: стандартный опрос (AskUserQuestion / Kimi QuestionDialog / Codex request_user_input)
+    let questionFallback = "";
+    let questionLineIdx = -1;
+    for (let i = firstOptLine - 1; i >= 0 && i > firstOptLine - 25; i--) {
+      const rawLine = rawLines[i];
+      const cleaned = rawLine.replace(/^[\s│┃╮╭]+|[\s│┃╯╰]+$/g, "").trim();
+      if (!cleaned) {
+        if (question || questionFallback) {
+          if (rawLines[i - 1] && rawLines[i - 1].trim()) continue;
+          break;
+        }
+        continue;
+      }
+      if (isSeparator(cleaned)) continue;
+      if (turnBoundaryRe.test(cleaned)) break;
+      const leading = rawLine.length - rawLine.replace(/^\s+/, "").length;
+      if (leading >= 8) continue;
+      const normQ = cleaned.replace(/^\?\s+/, "").trim();
+      if ((cleaned.startsWith("? ") || normQ.endsWith("?")) && !question) {
+        question = normQ;
+        questionLineIdx = i;
+        break;
+      }
+      if (!questionFallback) {
+        questionFallback = normQ;
+        questionLineIdx = i;
       }
     }
-    break;
+    if (!question) question = questionFallback;
+    if (!question) return null;
+
+    for (let i = questionLineIdx - 1; i >= 0 && i > questionLineIdx - 10; i--) {
+      const cleaned = rawLines[i].replace(/^[\s│┃╮╭]+|[\s│┃╯╰]+$/g, "").trim();
+      if (!cleaned) continue;
+      if (isSeparator(cleaned)) continue;
+      if (/^question$/i.test(cleaned)) continue;
+      if (modalKind === "kimi-question" || modalKind === "kimi-question-submit") {
+        kimiAutoSubmit = modalKind === "kimi-question" && !/\(○\)/.test(cleaned);
+        header = cleaned.replace(/\s+Submit\s*$/i, "").trim() || "Опрос Kimi";
+      } else {
+        const hasNavArrows = /[←→]/.test(cleaned);
+        const checkboxCount = (cleaned.match(/[☐☑✓✗▢▣]/g) || []).length;
+        const hasSubmit = /\bSubmit\b/i.test(cleaned);
+        if (hasNavArrows || checkboxCount >= 2 || hasSubmit) {
+          isMultiTab = true;
+          header = cleaned;
+        } else {
+          const dehead = cleaned.replace(/^[☐☑✓✗▢▣◯◉●○]\s*/, "").trim();
+          if (dehead && dehead.length <= 60 && !dehead.endsWith("?")) {
+            header = dehead;
+          }
+        }
+      }
+      break;
+    }
+    if (modalKind === "kimi-question" && kimiAutoSubmit === undefined) {
+      kimiAutoSubmit = true;
+    }
   }
-  // Стабильный хэш: нормализуем пробелы + добавляем сигнатуру первых опций (это устойчивее чем чистый question)
-  const normalize = (s: string) => s.trim().replace(/\s+/g, ' ').toLowerCase();
+
+  const normalize = (s: string) => s.trim().replace(/\s+/g, " ").toLowerCase();
   const sig = normalize(question) + "|" + filtered.slice(0, 3).map(o => normalize(o.label)).join("|");
   let h = 0;
   for (let i = 0; i < sig.length; i++) h = ((h << 5) - h + sig.charCodeAt(i)) | 0;
   const toolUseId = "tui-" + Math.abs(h).toString(36);
-  // Submit-review экран: «Review your answers» с опциями «Submit answers / Cancel»
   const isSubmitReview = isMultiTab && filtered.some(o => /^(Submit answers|Cancel)$/i.test(o.label));
   return {
     toolUseId,
@@ -2102,6 +2469,9 @@ function parseTuiModal(text: string): OpenQuestion | null {
     answered: false,
     isMultiTab,
     isSubmitReview,
+    selectedIdx,
+    modalKind,
+    kimiAutoSubmit,
   };
 }
 
@@ -2633,12 +3003,38 @@ async function ensureSubmitted(tty: string, sent: string, attempts = 2): Promise
 
 async function answerTuiQuestion(tty: string, optionIndex: number, freeText?: string): Promise<{ ok: boolean; error?: string }> {
   if (optionIndex < 1 || optionIndex > 9) return { ok: false, error: "optionIndex out of range 1-9" };
-  const downs = optionIndex - 1;
-  // Попытка 1: iTerm через write text — собрать всю последовательность одним AppleScript-вызовом
-  // (одна команда → меньше AppleScript overhead + меньше шанс race).
-  const seq = KEY_SEQ.down.repeat(downs) + (freeText || "") + KEY_SEQ.enter;
-  if (await sendKeysToItermByTty(tty, seq)) {
-    console.log(`[answer-question ${tty} idx=${optionIndex} freeText=${freeText ? "yes(" + freeText.length + ")" : "no"}] write-text (iTerm) OK`);
+  tuiContentsCache.byTty.delete(tty);
+  tuiContentsCache.at = 0;
+  const curModal = await getTuiQuestion(tty);
+  const curSelected = curModal?.selectedIdx ?? 1;
+  const mKind = curModal?.modalKind;
+  const autoSubmitKimi = !!curModal?.kimiAutoSubmit;
+  const delta = optionIndex - curSelected;
+  const moveSeq = delta >= 0 ? KEY_SEQ.down.repeat(delta) : KEY_SEQ.up.repeat(-delta);
+
+  // В Kimi QuestionDialog (Other) и ApprovalPanel (Reject with feedback) сначала Enter открывает поле ввода,
+  // в Codex request_user_input — Tab открывает поле notes, затем печатается freeText + Enter.
+  const needsEnterBeforeFreeText = !!freeText && (mKind === "kimi-question" || mKind === "kimi-approval");
+  const needsTabBeforeFreeText = !!freeText && mKind === "codex-question";
+
+  // Попытка 1: iTerm через write text
+  const firstSeq = needsEnterBeforeFreeText
+    ? (moveSeq + KEY_SEQ.enter)
+    : needsTabBeforeFreeText
+      ? (moveSeq + "\t")
+      : (moveSeq + (freeText || "") + KEY_SEQ.enter);
+  if (await sendKeysToItermByTty(tty, firstSeq)) {
+    if ((needsEnterBeforeFreeText || needsTabBeforeFreeText) && freeText) {
+      await new Promise(r => setTimeout(r, 150));
+      await sendKeysToItermByTty(tty, freeText + KEY_SEQ.enter);
+    }
+    if (mKind === "kimi-question" && autoSubmitKimi) {
+      await new Promise(r => setTimeout(r, 180));
+      await sendKeysToItermByTty(tty, KEY_SEQ.enter);
+    }
+    tuiContentsCache.byTty.delete(tty);
+    tuiContentsCache.at = 0;
+    console.log(`[answer-question ${tty} kind=${mKind ?? "std"} idx=${optionIndex} from=${curSelected} autoSubmit=${autoSubmitKimi} freeText=${freeText ? "yes(" + freeText.length + ")" : "no"}] write-text (iTerm) OK`);
     return { ok: true };
   }
   // Попытка 2: Terminal.app через CGEvent (как раньше)
@@ -2647,19 +3043,33 @@ async function answerTuiQuestion(tty: string, optionIndex: number, freeText?: st
   const termPid = sel.pid!;
   if (!loadCG()) return { ok: false, error: "CGEvent FFI failed to load" };
   try {
-    for (let i = 0; i < downs; i++) {
-      cgSendKey(termPid, 125);  // Down arrow
+    const stepKey = delta >= 0 ? 125 : 126; // 125=Down, 126=Up
+    const steps = Math.abs(delta);
+    for (let i = 0; i < steps; i++) {
+      cgSendKey(termPid, stepKey);
       await new Promise(r => setTimeout(r, 60));
     }
     await new Promise(r => setTimeout(r, 150));
     if (!freeText || freeText.length === 0) {
       cgSendKey(termPid, 36);  // Enter
+    } else if (needsEnterBeforeFreeText || needsTabBeforeFreeText) {
+      cgSendKey(termPid, needsTabBeforeFreeText ? 48 : 36);  // 48=Tab, 36=Enter
+      await new Promise(r => setTimeout(r, 150));
+      cgSendText(termPid, freeText);
+      await new Promise(r => setTimeout(r, 200));
+      cgSendKey(termPid, 36);  // Enter to save/submit
     } else {
       cgSendText(termPid, freeText);
       await new Promise(r => setTimeout(r, 200));
       cgSendKey(termPid, 36);  // Enter to submit
     }
-    console.log(`[answer-question ${tty} idx=${optionIndex} freeText=${freeText ? "yes(" + freeText.length + ")" : "no"}] CG-direct OK pid=${termPid}`);
+    if (mKind === "kimi-question" && autoSubmitKimi) {
+      await new Promise(r => setTimeout(r, 180));
+      cgSendKey(termPid, 36);  // Confirm Submit tab
+    }
+    tuiContentsCache.byTty.delete(tty);
+    tuiContentsCache.at = 0;
+    console.log(`[answer-question ${tty} kind=${mKind ?? "std"} idx=${optionIndex} from=${curSelected} autoSubmit=${autoSubmitKimi} freeText=${freeText ? "yes(" + freeText.length + ")" : "no"}] CG-direct OK pid=${termPid}`);
     return { ok: true };
   } catch (e: any) {
     console.error("[answer-question] CG error:", e?.message || e);
@@ -3093,11 +3503,13 @@ const HTML = `<!doctype html>
   .status-line .claude-mark { color: #f0c674; font-size: 14px; line-height: 1; animation: claude-pulse 1.4s ease-in-out infinite; }
   .status-line.tool .claude-mark { color: #58a6ff; }
   .status-line.waiting .claude-mark { color: #3fb950; animation: none; }
+  .status-line.attention .claude-mark { color: #d29922; animation: none; }
   .status-line.limit .claude-mark { color: #f85149; animation: none; font-size: 16px; }
   .status-line .wake-btn { margin-left: auto; background: #1f6feb; border: 0; color: #fff; font-size: 12px; padding: 4px 10px; border-radius: 6px; cursor: pointer; font-family: inherit; }
   .status-line .wake-btn:hover { background: #388bfd; }
   .status-line .wake-btn:disabled { opacity: 0.6; cursor: not-allowed; }
   .status-line .status-text { color: #8b949e; }
+  .status-line.tool .status-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   @keyframes claude-pulse { 0%,100% { opacity: 1; transform: rotate(0deg); } 50% { opacity: 0.4; transform: rotate(180deg); } }
   body.theme-light .status-line { color: #1f2328; }
   body.theme-light .status-line .status-text { color: #57606a; }
@@ -3106,18 +3518,25 @@ const HTML = `<!doctype html>
   .panel-header .interrupt-btn:hover { background: #cb2431; }
   /* Model-btn — как остальные round buttons (36×36 → auto с pill радиусом), с текстом типа "Opus 5" */
   .panel-header .model-btn { width: auto; min-width: auto; padding: 0 12px; font-size: 12px; font-weight: 500; border-radius: 18px; height: 36px; white-space: nowrap; letter-spacing: 0.02em; position: relative; }
-  .panel-header .model-btn:hover { background: #30363d; }
-  .panel-header .model-btn.disabled { opacity: 0.5; cursor: default; }
-  .panel-header .model-btn.disabled:hover { background: #21262d; }
-  body.theme-light .panel-header .model-btn { background: #eaeef2; color: #24292f; }
-  body.theme-light .panel-header .model-btn:hover { background: #d0d7de; }
+  .panel-header .agent-picker { position: relative; flex: none; }
+  .panel-header .agent-btn .agent-icon, .panel-header .agent-menu .agent-icon { display: block; width: 20px; height: 20px; flex: none; object-fit: contain; }
+  .panel-header .agent-icon[src$="/agent-kimi.svg"] { background: #141722; border-radius: 5px; padding: 2px; box-sizing: border-box; }
+  .panel-header .model-btn:hover, .panel-header .agent-btn:hover { background: #30363d; }
+  .panel-header .model-btn.disabled, .panel-header .agent-btn:disabled { opacity: 0.5; cursor: default; }
+  .panel-header .agent-btn[aria-busy="true"] { cursor: progress; }
+  .panel-header .model-btn.disabled:hover, .panel-header .agent-btn:disabled:hover { background: #21262d; }
+  .panel-header .agent-btn.external { background: #1f3a5f; color: #79c0ff; }
+  .panel-header .agent-btn.external:hover { background: #284b7a; }
+  body.theme-light .panel-header .model-btn, body.theme-light .panel-header .agent-btn { background: #eaeef2; color: #24292f; }
+  body.theme-light .panel-header .model-btn:hover, body.theme-light .panel-header .agent-btn:hover { background: #d0d7de; }
+  body.theme-light .panel-header .agent-btn.external { background: #ddf4ff; color: #0969da; }
   /* Dropdown с моделями — маленький popup под кнопкой.
      ВАЖНО: перебиваем родительский panel-header button (width:36px, border-radius:50%)
      через специфичные селекторы плюс !important — иначе кнопки-пункты станут круглыми
      36x36 и наложатся друг на друга. */
-  .panel-header .model-btn .model-menu { position: absolute; top: 42px; right: 0; background: #21262d; border: 1px solid #30363d; border-radius: 8px; padding: 4px; min-width: 150px; z-index: 100; box-shadow: 0 4px 12px rgba(0,0,0,0.4); display: block; }
-  body.theme-light .panel-header .model-btn .model-menu { background: #ffffff; border-color: #d0d7de; box-shadow: 0 4px 12px rgba(0,0,0,0.15); }
-  .panel-header .model-btn .model-menu .model-menu-item {
+  .panel-header .model-btn .model-menu, .panel-header .agent-menu { position: absolute; top: 42px; right: 0; background: #21262d; border: 1px solid #30363d; border-radius: 8px; padding: 4px; min-width: 150px; z-index: 100; box-shadow: 0 4px 12px rgba(0,0,0,0.4); display: block; }
+  body.theme-light .panel-header .model-menu, body.theme-light .panel-header .agent-menu { background: #ffffff; border-color: #d0d7de; box-shadow: 0 4px 12px rgba(0,0,0,0.15); }
+  .panel-header .model-btn .model-menu .model-menu-item, .panel-header .agent-menu .model-menu-item {
     display: block !important;
     width: 100% !important;
     min-width: 0 !important;
@@ -3133,11 +3552,25 @@ const HTML = `<!doctype html>
     font-family: inherit;
     white-space: nowrap;
   }
-  body.theme-light .panel-header .model-btn .model-menu .model-menu-item { color: #24292f; }
-  .panel-header .model-btn .model-menu .model-menu-item:hover { background: #30363d !important; color: white; }
-  body.theme-light .panel-header .model-btn .model-menu .model-menu-item:hover { background: #f6f8fa !important; color: #24292f; }
-  .panel-header .model-btn .model-menu .model-menu-item.current { color: #58a6ff; font-weight: 500; }
-  body.theme-light .panel-header .model-btn .model-menu .model-menu-item.current { color: #0969da; }
+  .panel-header .agent-menu .model-menu-item { display: flex !important; align-items: center; justify-content: flex-start; gap: 9px; }
+  .agent-mode-status { padding: 6px 12px; font-size: 11px; color: #8b949e; }
+  body.theme-light .agent-mode-status { color: #57606a; }
+  .agent-terminal { max-height: 38vh; overflow: auto; padding: 6px 14px; font-size: 12px; }
+  .agent-terminal summary { cursor: pointer; }
+  .agent-terminal pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+  body.theme-light .panel-header .model-menu-item { color: #24292f; }
+  .panel-header .model-menu-item:hover { background: #30363d !important; color: white; }
+  body.theme-light .panel-header .model-menu-item:hover { background: #f6f8fa !important; color: #24292f; }
+  .panel-header .model-menu-item.current { color: #58a6ff; font-weight: 500; }
+  body.theme-light .panel-header .model-menu-item.current { color: #0969da; }
+  .model-menu-row { display: flex; align-items: center; gap: 4px; }
+  .model-menu-row .model-menu-item { flex: 1; }
+  .effort-pills { display: flex; gap: 2px; padding-right: 4px; }
+  .effort-pill { width: auto !important; min-width: 0 !important; height: 22px !important; padding: 0 6px !important; border-radius: 4px !important; font-size: 11px !important; background: #30363d !important; color: #8b949e !important; border: 0; cursor: pointer; }
+  .effort-pill:hover { background: #388bfd !important; color: #fff !important; }
+  .effort-pill.current { background: #1f6feb !important; color: #fff !important; font-weight: 600; }
+  body.theme-light .effort-pill { background: #eaeef2 !important; color: #57606a !important; }
+  body.theme-light .effort-pill.current { background: #0969da !important; color: #fff !important; }
   .panel-header .close-btn:hover { background: #d73a49; color: white; }
   .warn { background: #321c1c; color: #f0c674; padding: 8px 14px; font-size: 12px; border-bottom: 1px solid #30363d; }
   .warn.self { background: #1f1633; color: #a371f7; }
@@ -3152,7 +3585,7 @@ const HTML = `<!doctype html>
   .msg .who { font-size: 11px; color: #6e7681; margin-bottom: 4px; font-weight: 500; text-transform: uppercase; letter-spacing: 0.05em; }
   .msg.user .who { color: #58a6ff; }
   .msg.assistant .who { color: #c9d1d9; }
-  .msg.tool .who { color: #8b949e; }
+  .msg.tool .who, .msg.progress .who { color: #8b949e; }
   /* Визуальное выделение user/assistant — чтобы в потоке TOOL-сообщений легко
      находить свои реплики и ответы Claude. Только цветной кант слева, без фона.
      Синий для user, зелёный для assistant. Tool остаётся плоским. */
@@ -3173,6 +3606,8 @@ const HTML = `<!doctype html>
   body.theme-light .q-step { background: #0969da; color: #ffffff; }
   body.theme-light .msg.question.answered .q-step { background: #1f883d; }
   .q-question { font-size: 15px; color: #f0f6fc; font-weight: 600; margin-bottom: 10px; line-height: 1.4; }
+  .q-question pre { font-weight: 400; font-size: 12px; background: rgba(13,17,23,0.65); border: 1px solid rgba(48,54,61,0.8); border-radius: 6px; padding: 8px 10px; margin: 8px 0 2px; max-height: 220px; overflow: auto; white-space: pre-wrap; word-break: break-all; }
+  body.theme-light .q-question pre { background: rgba(246,248,250,0.9); border-color: #d0d7de; color: #1f2328; }
   .q-opts { display: flex; flex-direction: column; gap: 6px; }
   .q-opt { display: block; width: 100%; text-align: left; background: #161b22; border: 1px solid #30363d; border-radius: 6px; padding: 8px 12px; color: #c9d1d9; font: inherit; cursor: default; transition: all 0.15s; position: relative; }
   button.q-opt.active { cursor: pointer; }
@@ -3344,8 +3779,9 @@ const HTML = `<!doctype html>
        чтобы вместе с Stop и X влезало в узкую шапку. */
     .panel-header .model-btn { width: auto !important; min-width: auto !important; height: 40px; padding: 0 10px; font-size: 11px; }
     /* Dropdown прижимаем к правому краю панели и ограничиваем шириной вьюпорта */
-    .panel-header .model-btn .model-menu { top: 46px; right: 0; min-width: 130px; max-width: calc(100vw - 24px); }
-    .panel-header .model-btn .model-menu .model-menu-item { padding: 11px 12px !important; font-size: 14px; }
+    .panel-header .model-btn .model-menu, .panel-header .agent-menu { top: 46px; right: 0; min-width: 130px; max-width: calc(100vw - 24px); }
+    .panel-header .agent-menu { left: 0; right: auto; }
+    .panel-header .model-btn .model-menu .model-menu-item, .panel-header .agent-menu .model-menu-item { padding: 11px 12px !important; font-size: 14px; }
     .feed { padding: 12px; }
     .msg { margin-bottom: 10px; }
     .msg .body { font-size: 13px; }
@@ -3398,7 +3834,7 @@ const HTML = `<!doctype html>
   body.theme-light .panel-header .interrupt-btn:hover { background: #cb2431; color: white; }
   body.theme-light .msg .who { color: #57606a; }
   body.theme-light .msg.user .who { color: #0550ae; }
-  body.theme-light .msg.tool .who { color: #424a53; }
+  body.theme-light .msg.tool .who, body.theme-light .msg.progress .who { color: #424a53; }
   /* Светлая тема: тот же кант, только оттенки чуть темнее для контраста с белым. */
   body.theme-light .msg.user { border-left-color: #0969da; }
   body.theme-light .msg.assistant { border-left-color: #1f883d; }
@@ -3542,8 +3978,14 @@ const HTML = `<!doctype html>
     </div>
     <div id="ns-resume-hint" class="ns-resume-hint" style="display:none"></div>
     <input id="ns-name" type="text" class="ns-input" placeholder="Название сессии" autocomplete="off" autocapitalize="off" autocorrect="off" />
+    <select id="ns-agent" class="ns-input" aria-label="Агент">
+      <option value="claude">Claude</option>
+      <option value="codex">Codex</option>
+      <option value="kimi">Kimi</option>
+      <option value="agy">Antigravity</option>
+    </select>
     <div class="ns-toggle-row" id="ns-rc-row">
-      <span>Remote Control</span>
+      <span id="ns-rc-label">Remote Control</span>
       <span class="toggle" id="ns-rc-toggle"><span class="toggle-thumb"></span></span>
     </div>
     <div id="ns-error" class="ns-error"></div>
@@ -3632,6 +4074,7 @@ const STATUS_LABELS = {
   thinking: "думает",
   tool: "запускает инструмент",
   waiting: "ждёт ответа",
+  attention: "ждёт твоего выбора",
   idle: "на паузе",
   unknown: "?",
 };
@@ -4306,15 +4749,21 @@ const newSessionBtn = document.getElementById("new-session-btn");
 const nsModal = document.getElementById("new-session-modal");
 const nsName = document.getElementById("ns-name");
 const nsCwd = document.getElementById("ns-cwd");
+const nsAgent = document.getElementById("ns-agent");
 const nsRcToggle = document.getElementById("ns-rc-toggle");
 const nsError = document.getElementById("ns-error");
 const nsApply = document.getElementById("ns-apply");
 const nsResumeHint = document.getElementById("ns-resume-hint");
 const nsRcRow = document.getElementById("ns-rc-row");
+const nsRcLabel = document.getElementById("ns-rc-label");
 let nsResumeState = null; // null = новая | {sid, title, hasLivePid}
+let nsCheckSequence = 0;
 function nsReset() {
+  nsCheckSequence++;
   nsName.value = "";
   nsCwd.value = "";
+  nsAgent.value = "claude";
+  nsRcLabel.textContent = "Remote Control";
   // Remote Control теперь включён по умолчанию и не отключаем — без него дашборд не может
   // ни читать сообщения, ни писать в сессию, и весь смысл инструмента теряется.
   nsRcToggle.classList.add("on");
@@ -4329,23 +4778,27 @@ function nsReset() {
   nsResumeState = null;
 }
 async function nsCheckExisting() {
+  const checkSequence = ++nsCheckSequence;
   const cwd = nsCwd.value.trim();
-  if (!cwd) {
+  if (!cwd || nsAgent.value !== "claude") {
     nsResumeHint.style.display = "none";
     nsName.classList.remove("locked"); nsName.readOnly = false;
     // Remote Control остаётся включённым и locked — он обязателен для всех сессий, не разлочиваем.
     nsApply.textContent = "Создать";
+    nsApply.disabled = false;
     nsResumeState = null;
     return;
   }
   try {
     const res = await fetch("/api/check-existing?cwd=" + encodeURIComponent(cwd));
     const info = await res.json();
+    if (checkSequence !== nsCheckSequence) return;
     if (!info.exists) {
       nsResumeHint.style.display = "none";
       nsName.classList.remove("locked"); nsName.readOnly = false;
       // Remote Control остаётся включённым и locked — он обязателен для всех сессий, не разлочиваем.
       nsApply.textContent = "Создать";
+      nsApply.disabled = false;
       nsResumeState = null;
       return;
     }
@@ -4372,6 +4825,11 @@ async function nsCheckExisting() {
   } catch {}
 }
 let nsCheckTimer = null;
+nsAgent.addEventListener("change", () => {
+  nsRcLabel.textContent = nsAgent.value === "claude" ? "Remote Control" : "Управление через CC Dash";
+  if (nsName.readOnly) nsName.value = "";
+  nsCheckExisting();
+});
 nsCwd.addEventListener("input", () => {
   clearTimeout(nsCheckTimer);
   nsCheckTimer = setTimeout(nsCheckExisting, 400);
@@ -4449,6 +4907,7 @@ nsApply.addEventListener("click", async () => {
       body: JSON.stringify({
         name,
         cwd: nsCwd.value.trim(),
+        agent: nsAgent.value,
         remoteControl: nsRcToggle.classList.contains("on"),
       }),
     });
@@ -4465,7 +4924,7 @@ nsApply.addEventListener("click", async () => {
       const findInterval = setInterval(() => {
         tries++;
         if (tries > 25) { clearInterval(findInterval); return; }
-        const found = (sessionsCache || []).find(s => s.title === name);
+        const found = (sessionsCache || []).find(s => data.sessionId ? s.sessionId === data.sessionId : s.title === name);
         if (found) {
           clearInterval(findInterval);
           onCardClick(found.sessionId);
@@ -4585,6 +5044,7 @@ let MODELS = [
   { id: "claude-opus-5", label: "Opus 5", alias: "claude-opus-5" },
   { id: "claude-fable-5", label: "Fable 5", alias: "claude-fable-5" },
 ];
+let MODELS_BY_AGENT = { claude: MODELS, kimi: [], agy: [], codex: [] };
 // claude-opus-4-8 → "Opus 4.8"; claude-haiku-4-5 → "Haiku 4.5"; claude-fable-5 → "Fable 5"
 function modelIdToLabelRaw(id) {
   const m = id.match(/^claude-([a-z]+)-(\\d+)(?:-(\\d+))?$/);
@@ -4600,47 +5060,100 @@ async function loadModels() {
       // alias = полный id: он всегда валиден для /model, в отличие от коротких (opus/fable),
       // которые указывают на «последнюю» модель семейства и могут увести не туда.
       MODELS = d.models.map(id => ({ id, label: modelIdToLabelRaw(id), alias: id }));
-      // Перерисовать шапки открытых панелей — label мог быть из fallback-списка
-      for (const sid of panels.keys()) updatePanelHeader(sid);
+      MODELS_BY_AGENT.claude = MODELS;
     }
+    if (d.byAgent && typeof d.byAgent === "object") {
+      for (const k of ["kimi", "agy", "codex"]) {
+        if (Array.isArray(d.byAgent[k])) MODELS_BY_AGENT[k] = d.byAgent[k];
+      }
+    }
+    // Перерисовать шапки открытых панелей — label мог быть из fallback-списка
+    for (const sid of panels.keys()) updatePanelHeader(sid);
   } catch {}
 }
 loadModels();
-function modelIdToLabel(id) {
-  if (!id) return "модель?";
-  const m = MODELS.find(x => x.id === id);
+function modelsForAgent(agent) {
+  const list = MODELS_BY_AGENT[agent || "claude"];
+  return (Array.isArray(list) && list.length) ? list : MODELS;
+}
+function modelIdToLabel(id, agent) {
+  if (!id) return "модель";
+  const list = modelsForAgent(agent);
+  const m = list.find(x => x.id === id) || MODELS.find(x => x.id === id);
   return m ? m.label : modelIdToLabelRaw(id);
 }
 // Открыть dropdown с моделями. Клик по пункту → шлём /model <alias> в TUI.
+function effortShortLabel(ef) {
+  const map = { low: "L", medium: "Med", high: "H", xhigh: "XH", max: "Max", ultra: "U" };
+  return map[ef] || (ef ? ef[0].toUpperCase() : "");
+}
 function openModelMenu(sid, panelEl) {
   const s = findSession(sid);
   if (!s || !s.tty) return;  // мёртвая сессия — некуда слать
   const btn = panelEl.querySelector(".model-btn");
+  dismissAgentMenu?.();
   const existing = panelEl.querySelector(".model-menu");
   if (existing) { existing.remove(); return; }  // toggle
+  const list = modelsForAgent(s.agent);
   const menu = document.createElement("div");
   menu.className = "model-menu";
-  menu.innerHTML = MODELS.map(m => {
+  menu.innerHTML = list.map(m => {
     const cur = m.id === s.model ? "current" : "";
-    return \`<button class="model-menu-item \${cur}" data-alias="\${m.alias}">\${m.label}</button>\`;
+    const hasEff = Array.isArray(m.efforts) && m.efforts.length > 0;
+    const pills = hasEff
+      ? \`<div class="effort-pills">\${m.efforts.map(ef => \`<button class="effort-pill \${cur && ef === s.effort ? "current" : ""}" data-alias="\${m.alias}" data-effort="\${ef}" title="Thinking: \${ef}">\${effortShortLabel(ef)}</button>\`).join("")}</div>\`
+      : "";
+    return \`<div class="model-menu-row"><button class="model-menu-item \${cur}" data-alias="\${m.alias}" data-has-efforts="\${hasEff ? "1" : ""}">\${m.label}</button>\${pills}</div>\`;
   }).join("");
   btn.appendChild(menu);
   menu.addEventListener("click", async (e) => {
     e.stopPropagation();
-    const item = e.target.closest(".model-menu-item");
+    const pill = e.target.closest(".effort-pill");
+    const item = pill || e.target.closest(".model-menu-item");
     if (!item) return;
+    // Если у модели есть выбор L/H/M, клик по самому названию модели не переключает её —
+    // нужно явно нажать одну из кнопок L/H/M.
+    if (!pill && item.dataset.hasEfforts === "1") {
+      const row = item.closest(".model-menu-row");
+      const pillsEl = row && row.querySelector(".effort-pills");
+      if (pillsEl) {
+        pillsEl.style.outline = "2px solid #58a6ff";
+        pillsEl.style.borderRadius = "4px";
+        setTimeout(() => { pillsEl.style.outline = ""; }, 900);
+      }
+      return;
+    }
     const alias = item.dataset.alias;
+    const effort = item.dataset.effort || undefined;
     menu.remove();
-    // Шлём /model <alias> в TUI через существующий send endpoint
+    const labelEl = btn.querySelector(".model-label");
+    const prevText = labelEl ? labelEl.textContent : "";
+    if (labelEl) labelEl.textContent = "…";
+    btn.classList.add("disabled");
+    // Шлём /model <alias> (+ effort для Kimi/Codex) в TUI через существующий send endpoint
     try {
       const res = await fetch("/api/session/" + sid + "/send", {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ text: "/model " + alias }),
+        body: JSON.stringify({ text: "/model " + alias, effort }),
       });
       const data = await res.json();
-      if (data.error) alert("Не удалось переключить модель: " + data.error);
-    } catch (err) { alert("Сеть: " + err.message); }
+      if (data.error) {
+        alert("Не удалось переключить модель: " + data.error);
+        if (labelEl) labelEl.textContent = prevText;
+        refreshFeedPanel(sid);
+      } else {
+        s.model = alias;
+        s.effort = data.effort || effort;
+        updatePanelHeader(sid);
+        refreshFeedPanel(sid);
+      }
+    } catch (err) {
+      alert("Сеть: " + err.message);
+      if (labelEl) labelEl.textContent = prevText;
+    } finally {
+      btn.classList.remove("disabled");
+    }
   });
   // Клик вне меню закрывает его
   const onOutside = (e) => {
@@ -4651,6 +5164,89 @@ function openModelMenu(sid, panelEl) {
   };
   setTimeout(() => document.addEventListener("click", onOutside), 0);
 }
+const AGENT_LIST = [
+  { id: "claude", label: "Claude" },
+  { id: "kimi", label: "Kimi" },
+  { id: "agy", label: "Antigravity" },
+  { id: "codex", label: "Codex" },
+];
+function agentIconSrc(id) {
+  return "/icons/agent-" + id + ".svg";
+}
+const AUTOMATION_LABELS = {
+  active: "Автоматический режим подтверждён",
+  manual: "Автоматический режим не включён",
+  pending: "Ожидаем подтверждения режима",
+};
+let dismissAgentMenu = null;
+function openAgentMenu(sid, panelEl) {
+  const s = findSession(sid);
+  if (!s || !s.tty) return;
+  const picker = panelEl.querySelector(".agent-picker");
+  const btn = picker.querySelector(".agent-btn");
+  const wasOpen = btn.getAttribute("aria-expanded") === "true";
+  dismissAgentMenu?.();
+  if (wasOpen || btn.disabled) return;
+  const curAgent = s.agent || "claude";
+  const menu = document.createElement("div");
+  menu.className = "agent-menu";
+  menu.setAttribute("role", "group");
+  menu.setAttribute("aria-label", "Выбор агента");
+  menu.innerHTML = AGENT_LIST.map(a => {
+    const current = a.id === curAgent;
+    return \`<button type="button" class="model-menu-item \${current ? "current" : ""}" data-agent="\${a.id}" aria-pressed="\${current}"><img class="agent-icon" src="\${agentIconSrc(a.id)}" alt=""> <span>\${a.label}</span></button>\`;
+  }).join("") + (s.automation ? '<div class="agent-mode-status">' + AUTOMATION_LABELS[s.automation] + '</div>' : "");
+  picker.appendChild(menu);
+  btn.setAttribute("aria-expanded", "true");
+  const onOutside = (e) => {
+    if (!picker.contains(e.target)) dismissAgentMenu();
+  };
+  const onEscape = (e) => {
+    if (e.key !== "Escape") return;
+    dismissAgentMenu();
+    btn.focus();
+  };
+  dismissAgentMenu = () => {
+    menu.remove();
+    btn.setAttribute("aria-expanded", "false");
+    document.removeEventListener("click", onOutside);
+    picker.removeEventListener("keydown", onEscape);
+    dismissAgentMenu = null;
+  };
+  document.addEventListener("click", onOutside);
+  picker.addEventListener("keydown", onEscape);
+  menu.addEventListener("click", async (e) => {
+    e.stopPropagation();
+    const item = e.target.closest(".model-menu-item");
+    if (!item) return;
+    const targetAgent = item.dataset.agent;
+    dismissAgentMenu();
+    if (targetAgent === curAgent) { btn.focus(); return; }
+    btn.setAttribute("aria-busy", "true");
+    btn.disabled = true;
+    try {
+      const res = await fetch("/api/session/" + sid + "/switch-agent", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ agent: targetAgent }),
+      });
+      const data = await res.json();
+      if (!res.ok || data.error) {
+        alert("Не удалось переключить агента: " + (data.error || res.status));
+      } else {
+        s.agent = targetAgent;
+        updatePanelHeader(sid);
+        refreshFeedPanel(sid);
+      }
+    } catch (err) {
+      alert("Сеть: " + err.message);
+    } finally {
+      btn.removeAttribute("aria-busy");
+      updatePanelHeader(sid);
+      if (document.activeElement === document.body) btn.focus();
+    }
+  });
+}
 function updatePanelHeader(sid) {
   const p = panels.get(sid);
   if (!p) return;
@@ -4659,11 +5255,26 @@ function updatePanelHeader(sid) {
   const titleEl = p.el.querySelector(".title-main");
   const cwdEl = p.el.querySelector(".cwd-line");
   const meta = s.pid > 0 ? "  ·  pid " + s.pid : "";
+  const agentBtn = p.el.querySelector(".agent-btn");
+  if (agentBtn) {
+    const agent = AGENT_LIST.find(a => a.id === s.agent) || AGENT_LIST[0];
+    const icon = agentBtn.querySelector(".agent-icon");
+    const src = agentIconSrc(agent.id);
+    if (icon.getAttribute("src") !== src) icon.setAttribute("src", src);
+    const automationLabel = AUTOMATION_LABELS[s.automation];
+    agentBtn.title = agent.label + " · Переключить агента" + (automationLabel ? " · " + automationLabel : "");
+    agentBtn.setAttribute("aria-label", agentBtn.title);
+    agentBtn.disabled = !s.tty || agentBtn.hasAttribute("aria-busy");
+    agentBtn.classList.toggle("external", agent.id !== "claude");
+  }
+  const agentTerminal = p.el.querySelector(".agent-terminal");
+  if (agentTerminal) agentTerminal.hidden = s.agent !== "agy" || !s.tty;
   // Обновляем label модели. Если сессия мёртвая — disabled (нет TUI куда слать /model).
   const modelBtn = p.el.querySelector(".model-btn");
   const modelLabel = p.el.querySelector(".model-label");
   if (modelBtn && modelLabel) {
-    modelLabel.textContent = modelIdToLabel(s.model);
+    const baseLabel = modelIdToLabel(s.model, s.agent);
+    modelLabel.textContent = s.effort ? (baseLabel + " · " + effortShortLabel(s.effort)) : baseLabel;
     modelBtn.classList.toggle("disabled", !s.tty);
     modelBtn.title = s.model || "Модель ещё не известна";
   }
@@ -4720,7 +5331,14 @@ function updatePanelHeader(sid) {
   // Status-line между feed и composer (стиль claude code: ✻ Думает… (1m 26s · ↑ 3.7k tokens))
   const statusLine = p.el.querySelector(".status-line");
   if (statusLine) {
-    const labels = { thinking: "Думает…", tool: "Запускает инструмент…", waiting: "Готов к ответу" };
+    const externalStatus = s.agent && s.agent !== "claude";
+    const labels = {
+      thinking: externalStatus ? "Работает…" : "Думает…",
+      tool: s.activityDetail || (externalStatus ? "Выполняет действие…" : "Запускает инструмент…"),
+      waiting: "Готов к ответу",
+      attention: "Ждёт ответа пользователя",
+      unknown: s.agent === "agy" ? "Статус в выводе Antigravity" : "Ожидает журнал агента…",
+    };
     // Сброс inline display — если старая версия кода выставила display:none через .style,
     // оно перебьёт новый класс. CSS .status-line управляет высотой через min-height + visibility.
     statusLine.style.display = "";
@@ -4738,7 +5356,7 @@ function updatePanelHeader(sid) {
         } catch (e2) { alert("Сеть: " + e2.message); }
         setTimeout(() => { btn.disabled = false; btn.textContent = "Разбудить"; }, 3000);
       });
-    } else if (!s.tty || s.status === "unknown") {
+    } else if (!s.tty || (s.status === "unknown" && !externalStatus)) {
       // Только если нет tty или совсем неизвестно — скрываем (высота зарезервирована через CSS).
       statusLine.className = "status-line hidden";
       statusLine.innerHTML = "";
@@ -4826,7 +5444,7 @@ async function refreshFeedPanel(sid) {
             return \`<div class="q-opt \${isPicked?"picked":""}"><span class=q-check>\${isPicked?"●":""}</span><span class=q-num>\${tuiNum}</span><span class=q-label>\${label}</span>\${desc?\`<div class=q-desc>\${desc}</div>\`:""}</div>\`;
           }
           const isFree = !!o.isFreeText;
-          const labelHtml = isFree ? "Свой вариант" : label;
+          const labelHtml = (isFree && (!label || /^Свой вариант/i.test(label))) ? "Свой вариант" : label;
           const freeInputHtml = isFree
             ? \`<input type="text" class="q-free-input" placeholder="Введите свой ответ…" \${q.answered?"disabled":""} />\`
             : "";
@@ -4872,9 +5490,10 @@ async function refreshFeedPanel(sid) {
         const cardClass = "q-card" + (isSubmittingThis ? " submitting" : "");
         return \`<div class="msg question \${q.answered?"answered":"open"}" data-tool-use-id="\${q.toolUseId}"><div class="who">вопрос</div><div class="\${cardClass}" data-tool-use-id="\${q.toolUseId}">\${headerHtml}<div class=q-question>\${renderMd(q.question)}</div><div class=q-opts>\${optsHtml}\${extraFreeTextHtml}</div>\${actionsHtml}\${statusHtml}</div></div>\`;
       }
+      const who = { user: "Вы", assistant: "Ответ", progress: "Ход работы", tool: "Действие" }[m.role] || "";
       return \`
       <div class="msg \${m.role}">
-        <div class="who">\${m.role}</div>
+        <div class="who">\${who}</div>
         <div class="body">\${renderMd(m.text)}</div>
       </div>
     \`;
@@ -4888,7 +5507,10 @@ async function refreshFeedPanel(sid) {
       const matchedAnswered = msgs.some(m =>
         m.role === "question" && m.question &&
         m.question.toolUseId === submittingTid && m.question.answered);
-      if (matchedAnswered) {
+      const stillOpen = msgs.some(m =>
+        m.role === "question" && m.question &&
+        m.question.toolUseId === submittingTid && !m.question.answered);
+      if (matchedAnswered || !stillOpen) {
         questionSubmitting.delete(sid);
         questionSelections.delete(sid);
         questionFreeTexts.delete(sid);
@@ -4909,13 +5531,13 @@ async function refreshFeedPanel(sid) {
 async function refreshTuiMirror(sid) {
   const p = panels.get(sid);
   if (!p) return;
-  const mirrorEl = p.el.querySelector(".q-tui-mirror");
-  if (!mirrorEl) return;  // Нет multi-tab контрола в этой панели — пропускаем
+  const mirrors = p.el.querySelectorAll(".q-tui-mirror, .agent-terminal[open]:not([hidden]) pre");
+  if (!mirrors.length) return;
   try {
     const r = await fetch("/api/session/" + sid + "/tui-mirror", { cache: "no-store" });
     if (!r.ok) return;
     const { content } = await r.json();
-    if (mirrorEl.textContent !== content) mirrorEl.textContent = content;
+    for (const mirror of mirrors) if (mirror.textContent !== content) mirror.textContent = content;
   } catch {}
 }
 
@@ -4931,6 +5553,11 @@ function openPanel(sid) {
         <div class="title-main"></div>
         <div class="cwd-line"></div>
       </div>
+      <div class="agent-picker">
+        <button type="button" class="agent-btn" aria-expanded="false" aria-label="Переключить агента">
+          <img class="agent-icon" alt="">
+        </button>
+      </div>
       <button class="model-btn" title="Модель">
         <span class="model-label">…</span>
       </button>
@@ -4944,6 +5571,7 @@ function openPanel(sid) {
     </div>
     <div class="warn" style="display:none"></div>
     <div class="feed"><div class="msg"><div class="who">…</div><div class="body">загружаю</div></div></div>
+    <details class="agent-terminal" hidden><summary>Вывод Antigravity</summary><pre></pre></details>
     <div class="status-line" style="display:none"><span class="claude-mark">✻</span><span class="status-text"></span></div>
     <div class="composer-wrap">
       <div class="send-error"></div>
@@ -5391,6 +6019,7 @@ function openPanel(sid) {
 
   el.querySelector(".close-btn").addEventListener("click", () => closePanel(sid));
   el.querySelector(".focus-btn").addEventListener("click", () => focusWindow(sid));
+  el.querySelector(".agent-btn").addEventListener("click", () => openAgentMenu(sid, el));
   el.querySelector(".model-btn").addEventListener("click", (e) => {
     e.stopPropagation();
     openModelMenu(sid, el);
@@ -5745,6 +6374,7 @@ function setupPanelDrag(panelEl, sid) {
 function closePanel(sid) {
   const p = panels.get(sid);
   if (!p) return;
+  if (p.el.querySelector(".agent-menu")) dismissAgentMenu?.();
   clearInterval(p.pollInterval);
   if (p.mirrorInterval) clearInterval(p.mirrorInterval);
   p.el.remove();
@@ -6412,11 +7042,13 @@ async function applyUpdate(): Promise<{ ok: boolean; error?: string }> {
     updateState = { phase: "install-done", percent: 70, startedAt };
     // 3. Copy свежие файлы в RUNTIME (~/.cc-dashboard) (70 → 90%)
     const RUNTIME = join(homedir(), ".cc-dashboard");
-    for (const f of ["server.ts", "package.json", "bun.lock", "setup-auth.ts", "setup-local.ts", "RELEASE.json", "RELEASE-history.json"]) {
+    for (const f of ["server.ts", "agents.ts", "package.json", "bun.lock", "setup-auth.ts", "setup-local.ts", "RELEASE.json", "RELEASE-history.json"]) {
       try { cpSync(join(repoPath, f), join(RUNTIME, f)); } catch (e) { console.warn(`[update] skip ${f}:`, e); }
     }
     try { cpSync(join(repoPath, "node_modules"), join(RUNTIME, "node_modules"), { recursive: true }); } catch {}
     try { cpSync(join(repoPath, "icons"), join(RUNTIME, "icons"), { recursive: true }); } catch {}
+    mkdirSync(join(RUNTIME, "tools"), { recursive: true });
+    cpSync(join(repoPath, "tools", "export-transcripts.ts"), join(RUNTIME, "tools", "export-transcripts.ts"));
     updateState = { phase: "copied", percent: 90, startedAt };
     // 4. Persist state для нового процесса
     await Bun.write(UPDATE_STATUS_FILE, JSON.stringify({ phase: "restart", percent: 95, startedAt }));
@@ -6785,6 +7417,12 @@ Bun.serve({
     if (url.pathname === "/icon.svg") {
       return new Response(ICON_SVG, { headers: { "content-type": "image/svg+xml" } });
     }
+    const agentIcon = url.pathname.match(/^\/icons\/(agent-(?:claude|kimi|agy|codex)\.svg)$/);
+    if (agentIcon) {
+      const file = Bun.file(join(import.meta.dir, "icons", agentIcon[1]));
+      if (!await file.exists()) return new Response("not found", { status: 404 });
+      return new Response(file, { headers: { "content-type": "image/svg+xml", "cache-control": "private, max-age=86400" } });
+    }
     const pngMatch = url.pathname.match(/^\/icon-(180|192|512)\.png$/);
     if (pngMatch) {
       const path = `${homedir()}/.cc-dashboard/icons/icon-${pngMatch[1]}.png`;
@@ -6930,8 +7568,9 @@ Bun.serve({
     }
 
     if (url.pathname === "/api/models") {
-      // Список моделей которые понимает установленный claude CLI. Кэш до смены mtime бинарника.
-      return Response.json({ models: await discoverModels() });
+      // Список моделей которые понимает установленный claude CLI + модели других агентов.
+      const claudeModels = await discoverModels();
+      return Response.json({ models: claudeModels, byAgent: getAgentModels() });
     }
     if (url.pathname === "/api/find-by-name" && req.method === "POST") {
       // Поиск файла по имени. Используется для inline-code-блоков где упомянуто только
@@ -7037,30 +7676,55 @@ Bun.serve({
       if (sid === mainSessionSid) {
         return Response.json({ error: "Главную сессию дашборда нельзя закрыть" }, { status: 403 });
       }
-      const meta = sessionMeta.get(sid);
-      const pid = meta?.pid;
-      const tty = meta?.tty;
-      const jsonlPath = meta?.jsonlPath;
-      // Диагностический лог — юзер жаловался что "сессии сами уходят в спячку". Логирование
-      // тут даст ответ: если строка [/close ... mode=sleep] есть в out.log за момент смерти —
-      // это был явный клик юзера. Если нет — процесс упал сам (диагностика через death log).
-      const ua = (req.headers.get("user-agent") || "").slice(0, 80);
-      console.log(`[/close] sid=${sid.slice(0,8)} mode=${mode} pid=${pid ?? "?"} tty=${tty ?? "?"} cwd="${meta?.cwd ?? "?"}" ua="${ua}"`);
-      // 1. Сначала убить claude pid — иначе Terminal покажет диалог «закрыть вкладку с запущенным процессом?» и tab останется
-      if (pid && pid > 0) {
-        try { process.kill(pid, "SIGTERM"); } catch {}
-        await new Promise(r => setTimeout(r, 300));
-        // Если не отвалился — SIGKILL
-        try { process.kill(pid, 0); /* check alive */ try { process.kill(pid, "SIGKILL"); } catch {} } catch {}
+      if (restoringSessions.has(sid) || closingSessions.has(sid) || switchingSessions.has(sid)) {
+        return Response.json({ error: "Сессия уже запускается или закрывается" }, { status: 409 });
       }
-      // 2. Закрыть вкладку preferred-терминала: exit для shell, потом close (без диалога «процесс запущен»)
-      if (tty) {
-        const term = preferredTerm();
-        // ВАЖНО: s и t в repeat — ссылки по номеру («сессия 1 вкладки 8»), а не по самой
-        // вкладке. После exit терминал сам закрывает вкладку, номер 8 переходит к соседней,
-        // и следующий close закрывал ЕЁ (поймано 04.11.2026 на тестовых вкладках). Поэтому
-        // после exit вкладка ищется заново: в iTerm по unique id, в Terminal — по tty.
-        const script = term === "iTerm2" ? itermExitAndCloseScript(`(tty of s) is "/dev/${tty}"`) : `tell application "Terminal"
+      closingSessions.add(sid);
+      try {
+        const meta = sessionMeta.get(sid);
+        const agent = getSessionAgentState(sid);
+        const external = agent && agent.agent !== "claude";
+        const tty = external ? await verifyExternalTty(sid) : meta?.tty;
+        const pid = external ? (tty ? agent.pid : undefined) : meta?.pid;
+        const jsonlPath = meta?.jsonlPath;
+        if (mode !== "delete" && meta?.cwd && meta.title && /^[0-9a-f-]{36}$/i.test(sid)) {
+          try { await syncSessionArchive(sid, meta.title, meta.cwd, meta.jsonlPath, true); }
+          catch (error) {
+            return Response.json({ error: "Не удалось сохранить историю: " + (error instanceof Error ? error.message : String(error)) }, { status: 500 });
+          }
+        }
+        if (mode !== "delete" && external && tty) {
+          const agySessionId = agent.agent === "agy" ? await exitAntigravity(tty) : undefined;
+          if (agySessionId) rememberAgyTranscript(sid, agySessionId);
+          const override = sessionModelOverride.get(sid);
+          rememberAgentResume(sid, override && override.at > agent.switchedAtMs ? override.model : undefined, agySessionId);
+        } else if (mode !== "delete" && !external && pid && pid > 0 && jsonlPath) {
+          const model = claudeResumeModel(sid, await readStatus(jsonlPath));
+          if (model) {
+            sessionModelOverride.set(sid, { model, at: Date.now() });
+            saveSessionModels();
+          }
+        }
+        // Диагностический лог — юзер жаловался что "сессии сами уходят в спячку". Логирование
+        // тут даст ответ: если строка [/close ... mode=sleep] есть в out.log за момент смерти —
+        // это был явный клик юзера. Если нет — процесс упал сам (диагностика через death log).
+        const ua = (req.headers.get("user-agent") || "").slice(0, 80);
+        console.log(`[/close] sid=${sid.slice(0,8)} mode=${mode} pid=${pid ?? "?"} tty=${tty ?? "?"} cwd="${meta?.cwd ?? "?"}" ua="${ua}"`);
+        // 1. Сначала убить claude pid — иначе Terminal покажет диалог «закрыть вкладку с запущенным процессом?» и tab останется
+        if (pid && pid > 0) {
+          try { process.kill(pid, "SIGTERM"); } catch {}
+          await new Promise(r => setTimeout(r, 300));
+          // Если не отвалился — SIGKILL
+          try { process.kill(pid, 0); /* check alive */ try { process.kill(pid, "SIGKILL"); } catch {} } catch {}
+        }
+        // 2. Закрыть вкладку preferred-терминала: exit для shell, потом close (без диалога «процесс запущен»)
+        if (tty) {
+          const term = preferredTerm();
+          // ВАЖНО: s и t в repeat — ссылки по номеру («сессия 1 вкладки 8»), а не по самой
+          // вкладке. После exit терминал сам закрывает вкладку, номер 8 переходит к соседней,
+          // и следующий close закрывал ЕЁ (поймано 04.11.2026 на тестовых вкладках). Поэтому
+          // после exit вкладка ищется заново: в iTerm по unique id, в Terminal — по tty.
+          const script = term === "iTerm2" ? itermExitAndCloseScript(`(tty of s) is "/dev/${tty}"`) : `tell application "Terminal"
   set found to false
   repeat with w in windows
     repeat with t in tabs of w
@@ -7088,43 +7752,52 @@ Bun.serve({
   end repeat
   return "ok"
 end tell`;
-        // Не spawnSync: внутри do script + delay + close, и при занятой вкладке
-        // это вешало весь дашборд до таймаута AppleEvent.
-        await osaRun(["osascript", "-e", script]);
+          // Не spawnSync: внутри do script + delay + close, и при занятой вкладке
+          // это вешало весь дашборд до таймаута AppleEvent.
+          await osaRun(["osascript", "-e", script]);
+        }
+        if (external) setSessionAgentState(sid, { ...agent, tty: null, pid: undefined });
+        if (mode !== "delete" && meta?.cwd && meta.title && /^[0-9a-f-]{36}$/i.test(sid)) {
+          try { await syncSessionArchive(sid, meta.title, meta.cwd, meta.jsonlPath, true); }
+          catch (error) { console.warn("[archive] закрытие", sid.slice(0, 8), error instanceof Error ? error.message : String(error)); }
+        }
+        const info = { cwd: meta?.cwd, title: meta?.title };
+        if (mode === "delete") {
+          // Удаляем jsonl и НЕ добавляем в hiddenSids — иначе карточка
+          // остаётся висеть в «Закрытых сессиях» с кнопкой Восстановить,
+          // но восстанавливать уже нечего (jsonl нет). Заодно чистим
+          // старую запись hidden если пользователь удаляет уже скрытую сессию.
+          if (jsonlPath) { try { await unlink(jsonlPath); } catch {} }
+          if (agent?.standalone) forgetSessionAgent(sid);
+          hiddenSids.delete(sid);
+          await saveHiddenSids();
+        } else if (mode === "sleep") {
+          // sleep: процесс убит, tab закрыт, jsonl цел, hiddenSids не тронут.
+          // Карточка остаётся в welcome-grid как «мёртвая» → бейдж «спит» + кнопка «Разбудить».
+          // Восстановление через существующий /api/restore (тот же путь что для упавших-самостоятельно).
+          hiddenSids.delete(sid);  // если раньше была в hidden — вернём на welcome-grid
+          await saveHiddenSids();
+        } else {
+          hiddenSids.set(sid, info);
+          await saveHiddenSids();
+        }
+        return Response.json({ ok: true, mode });
+      } finally {
+        closingSessions.delete(sid);
       }
-      const info = { cwd: meta?.cwd, title: meta?.title };
-      if (mode === "delete") {
-        // Удаляем jsonl и НЕ добавляем в hiddenSids — иначе карточка
-        // остаётся висеть в «Закрытых сессиях» с кнопкой Восстановить,
-        // но восстанавливать уже нечего (jsonl нет). Заодно чистим
-        // старую запись hidden если пользователь удаляет уже скрытую сессию.
-        if (jsonlPath) { try { await unlink(jsonlPath); } catch {} }
-        hiddenSids.delete(sid);
-        await saveHiddenSids();
-      } else if (mode === "sleep") {
-        // sleep: процесс убит, tab закрыт, jsonl цел, hiddenSids не тронут.
-        // Карточка остаётся в welcome-grid как «мёртвая» → бейдж «спит» + кнопка «Разбудить».
-        // Восстановление через существующий /api/restore (тот же путь что для упавших-самостоятельно).
-        hiddenSids.delete(sid);  // если раньше была в hidden — вернём на welcome-grid
-        await saveHiddenSids();
-      } else {
-        hiddenSids.set(sid, info);
-        await saveHiddenSids();
-      }
-      return Response.json({ ok: true, mode });
     }
     const unhideMatch = url.pathname.match(/^\/api\/session\/([^/]+)\/unhide$/);
     if (unhideMatch && req.method === "POST") {
       const sid = unhideMatch[1];
       const body = await req.json().catch(() => ({})) as { restore?: boolean };
       const info = hiddenSids.get(sid);
-      hiddenSids.delete(sid);
-      await saveHiddenSids();
-      // Если попросили restore — поднять терминальную сессию через claude --resume
+      // Если попросили restore — продолжить сессию в терминале.
       if (body.restore && info?.cwd) {
-        const r = await restoreSession(sid, info.cwd);
+        const r = await restoreSession(sid, info.cwd, info.title ?? undefined);
         if (!r.ok) return Response.json({ ok: false, error: r.error }, { status: 500 });
       }
+      hiddenSids.delete(sid);
+      await saveHiddenSids();
       return Response.json({ ok: true, total: hiddenSids.size });
     }
     if (url.pathname === "/api/hidden-sessions") {
@@ -7134,7 +7807,9 @@ end tell`;
       // добавляем preview первого user-сообщения — иначе безымянные Claude.app-
       // сессии в UI сливаются в кучу неотличимых строчек.
       const enriched = await Promise.all([...hiddenSids].map(async ([sid, info]) => {
-        let title = info.title || "";
+        const state = getSessionAgentState(sid);
+        const standalone = state?.standalone ? state : undefined;
+        let title = info.title || standalone?.dashboardTitle || "";
         let preview = "";
         let hasJsonl = false;
         try {
@@ -7165,112 +7840,126 @@ end tell`;
             } catch {}
           }
         } catch {}
-        return { sid, ...info, title, preview, hasJsonl };
+        return { sid, ...info, cwd: info.cwd || standalone?.cwd, title, preview, canRestore: hasJsonl || !!standalone };
       }));
-      // Автоочистка stale-записей: если jsonl нет (сессия удалена насовсем через
-      // старый багованный delete в v<1.0.77, или jsonl вручную удалён), убираем sid
-      // из hiddenSids и не показываем в UI. Иначе там висят Восстановить-кнопки,
-      // которые ведут к ошибке "нет jsonl".
-      const stale = enriched.filter(e => !e.hasJsonl);
+      // Прямые CLI-сессии восстанавливаются по сохранённому состоянию карточки.
+      // Удаляем запись только когда нет ни этого состояния, ни журнала Claude.
+      const stale = enriched.filter(e => !e.canRestore);
       if (stale.length > 0) {
         for (const s of stale) hiddenSids.delete(s.sid);
         await saveHiddenSids();
-        console.log(`[hidden-sessions] cleaned ${stale.length} stale entries (no jsonl)`);
+        console.log(`[hidden-sessions] cleaned ${stale.length} stale entries`);
       }
-      return Response.json(enriched.filter(e => e.hasJsonl).map(({ hasJsonl, ...rest }) => rest));
+      return Response.json(enriched.filter(e => e.canRestore).map(({ canRestore, ...rest }) => rest));
     }
     if (url.pathname === "/api/check-existing" && req.method === "GET") {
       const cwdRaw = (url.searchParams.get("cwd") || "").trim();
       if (!cwdRaw) return Response.json({ exists: false });
       const cwd = cwdRaw.startsWith("~") ? cwdRaw.replace(/^~/, homedir()) : cwdRaw;
       try {
-        const encoded = cwd.replace(/[^a-zA-Z0-9]/g, "-");
-        const projectDir = join(PROJECTS_DIR, encoded);
-        const files = await readdir(projectDir).catch(() => [] as string[]);
-        const livePidSids = new Set((await gatherPidInfos()).map(p => p.sessionId).filter(Boolean));
-        const cutoff = Date.now() - 30 * 24 * 60 * 60 * 1000;
-        let best: { sid: string; mtime: number; hasLivePid: boolean } | null = null;
-        for (const f of files) {
-          if (!f.endsWith(".jsonl")) continue;
-          const sid = f.replace(/\.jsonl$/, "");
+          const encoded = cwd.replace(/[^a-zA-Z0-9]/g, "-");
+          const projectDir = join(PROJECTS_DIR, encoded);
+          const files = await readdir(projectDir).catch(() => [] as string[]);
+          const livePidSids = new Set((await gatherPidInfos()).map(p => p.sessionId).filter(Boolean));
+          const cutoff = Date.now() - 30 * 24 * 60 * 60 * 1000;
+          let best: { sid: string; mtime: number; hasLivePid: boolean } | null = null;
+          for (const f of files) {
+            if (!f.endsWith(".jsonl")) continue;
+            const sid = f.replace(/\.jsonl$/, "");
+            try {
+              const filePath = join(projectDir, f);
+              const st = await stat(filePath);
+              if (st.mtimeMs < cutoff) continue;
+              const head = await readHead(filePath, 16 * 1024);
+              const lines = head.split("\n").filter(l => l.trim().startsWith("{"));
+              let hasRealUserMsg = false;
+              for (const line of lines) {
+                try {
+                  const r = JSON.parse(line);
+                  if (r.type !== "user") continue;
+                  const c = r.message?.content;
+                  const text = typeof c === "string" ? c : (Array.isArray(c) ? c.filter((x: any) => x?.type === "text").map((x: any) => x.text || "").join("") : "");
+                  if (text.trim() && !text.startsWith("<command-") && !text.startsWith("<system-reminder")) { hasRealUserMsg = true; break; }
+                } catch {}
+              }
+              if (!hasRealUserMsg) continue;
+              const hasLivePid = livePidSids.has(sid);
+              if (!best || st.mtimeMs > best.mtime) best = { sid, mtime: st.mtimeMs, hasLivePid };
+            } catch {}
+          }
+          if (!best) return Response.json({ exists: false });
+          // Достанем title (если есть)
+          let title: string | null = null;
           try {
-            const filePath = join(projectDir, f);
-            const st = await stat(filePath);
-            if (st.mtimeMs < cutoff) continue;
-            const head = await readHead(filePath, 16 * 1024);
-            const lines = head.split("\n").filter(l => l.trim().startsWith("{"));
-            let hasRealUserMsg = false;
-            for (const line of lines) {
-              try {
-                const r = JSON.parse(line);
-                if (r.type !== "user") continue;
-                const c = r.message?.content;
-                const text = typeof c === "string" ? c : (Array.isArray(c) ? c.filter((x: any) => x?.type === "text").map((x: any) => x.text || "").join("") : "");
-                if (text.trim() && !text.startsWith("<command-") && !text.startsWith("<system-reminder")) { hasRealUserMsg = true; break; }
-              } catch {}
-            }
-            if (!hasRealUserMsg) continue;
-            const hasLivePid = livePidSids.has(sid);
-            if (!best || st.mtimeMs > best.mtime) best = { sid, mtime: st.mtimeMs, hasLivePid };
+            const jsonlPath = join(projectDir, best.sid + ".jsonl");
+            title = await getTitleCached(best.sid, jsonlPath);
           } catch {}
+          return Response.json({ exists: true, sid: best.sid, title, hasLivePid: best.hasLivePid });
+        } catch { return Response.json({ exists: false }); }
+      }
+      if (url.pathname === "/api/session/new" && req.method === "POST") {
+        const body = await req.json().catch(() => ({})) as { name?: string; cwd?: string; remoteControl?: boolean; agent?: string };
+        const name = String(body.name ?? "").trim();
+        const cwdRaw = String(body.cwd ?? "").trim() || "~";
+        let rc = !!body.remoteControl;
+        const agent = body.agent ?? "claude";
+        if (!isValidAgent(agent)) return Response.json({ error: "Неизвестный агент" }, { status: 400 });
+        if (!name) return Response.json({ error: "Название обязательно" }, { status: 400 });
+        if (!/^[\p{L}\p{N} _.\-]+$/u.test(name)) return Response.json({ error: "Название содержит недопустимые символы" }, { status: 400 });
+        const expandedCwd = cwdRaw.startsWith("~") ? cwdRaw.replace(/^~/, homedir()) : cwdRaw;
+        if (agent !== "claude" && !expandedCwd.startsWith("/")) {
+          return Response.json({ error: "Укажи абсолютный путь к папке проекта" }, { status: 400 });
         }
-        if (!best) return Response.json({ exists: false });
-        // Достанем title (если есть)
-        let title: string | null = null;
+        const cwd = agent === "claude" ? expandedCwd : resolve(expandedCwd);
+        if (agent !== "claude") {
+          if ((existsSync(cwd) && !automationAllowedIn(cwd)) || cwd === homedir()) {
+            return Response.json({ error: "Для автоматического режима нужна отдельная папка проекта" }, { status: 400 });
+          }
+          try { checkAgentExecutable(agent); } catch (error) {
+            return Response.json({ error: error instanceof Error ? error.message : String(error) }, { status: 400 });
+          }
+        }
+        // Ищем существующий jsonl в этой папке БЕЗ живого Terminal-pid — берём для resume.
+        // Так подхватываем desktop-сессии (или прошлые терминальные, которые закрыли).
+        let resumeSid: string | null = null;
         try {
-          const jsonlPath = join(projectDir, best.sid + ".jsonl");
-          title = await getTitleCached(best.sid, jsonlPath);
-        } catch {}
-        return Response.json({ exists: true, sid: best.sid, title, hasLivePid: best.hasLivePid });
-      } catch { return Response.json({ exists: false }); }
-    }
-    if (url.pathname === "/api/session/new" && req.method === "POST") {
-      const body = await req.json().catch(() => ({})) as { name?: string; cwd?: string; remoteControl?: boolean };
-      const name = String(body.name ?? "").trim();
-      const cwdRaw = String(body.cwd ?? "").trim() || "~";
-      let rc = !!body.remoteControl;
-      if (!name) return Response.json({ error: "Название обязательно" }, { status: 400 });
-      if (!/^[\p{L}\p{N} _.\-]+$/u.test(name)) return Response.json({ error: "Название содержит недопустимые символы" }, { status: 400 });
-      const cwd = cwdRaw.startsWith("~") ? cwdRaw.replace(/^~/, homedir()) : cwdRaw;
-      // Ищем существующий jsonl в этой папке БЕЗ живого Terminal-pid — берём для resume.
-      // Так подхватываем desktop-сессии (или прошлые терминальные, которые закрыли).
-      let resumeSid: string | null = null;
-      try {
-        const encoded = cwd.replace(/[^a-zA-Z0-9]/g, "-");
-        const projectDir = join(PROJECTS_DIR, encoded);
-        const files = await readdir(projectDir).catch(() => [] as string[]);
-        const livePidSids = new Set((await gatherPidInfos()).map(p => p.sessionId).filter(Boolean));
-        const cutoff = Date.now() - 30 * 24 * 60 * 60 * 1000;  // не старее 30 дней
-        let best: { sid: string; mtime: number } | null = null;
-        for (const f of files) {
-          if (!f.endsWith(".jsonl")) continue;
-          const sid = f.replace(/\.jsonl$/, "");
-          if (livePidSids.has(sid)) continue;
-          try {
-            const filePath = join(projectDir, f);
-            const st = await stat(filePath);
-            if (st.mtimeMs < cutoff) continue;
-            // Проверка содержимого: пропускаем jsonl без реальных user-сообщений
-            const head = await readHead(filePath, 16 * 1024);
-            const lines = head.split("\n").filter(l => l.trim().startsWith("{"));
-            let hasRealUserMsg = false;
-            for (const line of lines) {
-              try {
-                const r = JSON.parse(line);
-                if (r.type !== "user") continue;
-                const c = r.message?.content;
-                const text = typeof c === "string" ? c : (Array.isArray(c) ? c.filter((x: any) => x?.type === "text").map((x: any) => x.text || "").join("") : "");
-                if (text.trim() && !text.startsWith("<command-") && !text.startsWith("<system-reminder")) {
-                  hasRealUserMsg = true;
-                  break;
-                }
-              } catch {}
-            }
-            if (!hasRealUserMsg) continue;
-            if (!best || st.mtimeMs > best.mtime) best = { sid, mtime: st.mtimeMs };
-          } catch {}
+          if (agent === "claude") {
+          const encoded = cwd.replace(/[^a-zA-Z0-9]/g, "-");
+          const projectDir = join(PROJECTS_DIR, encoded);
+          const files = await readdir(projectDir).catch(() => [] as string[]);
+          const livePidSids = new Set((await gatherPidInfos()).map(p => p.sessionId).filter(Boolean));
+          const cutoff = Date.now() - 30 * 24 * 60 * 60 * 1000;  // не старее 30 дней
+          let best: { sid: string; mtime: number } | null = null;
+          for (const f of files) {
+            if (!f.endsWith(".jsonl")) continue;
+            const sid = f.replace(/\.jsonl$/, "");
+            if (livePidSids.has(sid)) continue;
+            try {
+              const filePath = join(projectDir, f);
+              const st = await stat(filePath);
+              if (st.mtimeMs < cutoff) continue;
+              // Проверка содержимого: пропускаем jsonl без реальных user-сообщений
+              const head = await readHead(filePath, 16 * 1024);
+              const lines = head.split("\n").filter(l => l.trim().startsWith("{"));
+              let hasRealUserMsg = false;
+              for (const line of lines) {
+                try {
+                  const r = JSON.parse(line);
+                  if (r.type !== "user") continue;
+                  const c = r.message?.content;
+                  const text = typeof c === "string" ? c : (Array.isArray(c) ? c.filter((x: any) => x?.type === "text").map((x: any) => x.text || "").join("") : "");
+                  if (text.trim() && !text.startsWith("<command-") && !text.startsWith("<system-reminder")) {
+                    hasRealUserMsg = true;
+                    break;
+                  }
+                } catch {}
+              }
+              if (!hasRealUserMsg) continue;
+              if (!best || st.mtimeMs > best.mtime) best = { sid, mtime: st.mtimeMs };
+            } catch {}
+          }
+          if (best) resumeSid = best.sid;
         }
-        if (best) resumeSid = best.sid;
       } catch {}
       // Если resume — автоматически включаем /remote-control, чтобы terminal + Claude.app + dashboard
       // могли работать в тандеме на одной сессии (как ты просил).
@@ -7278,7 +7967,7 @@ end tell`;
       // Защита: если для resumeSid уже есть живой терминальный pid — отказ (нельзя дублировать)
       if (resumeSid) {
         const livePids = await gatherPidInfos();
-        if (livePids.some(p => p.sessionId === resumeSid)) {
+        if (livePids.some(p => p.tty && (p.sessionId === resumeSid || p.resumeSid === resumeSid)) || await verifyExternalTty(resumeSid)) {
           return Response.json({ error: "Эта сессия уже открыта в терминале — нельзя дублировать. Открой её карточку в дашборде." }, { status: 409 });
         }
       }
@@ -7340,8 +8029,8 @@ end tell`;
             `Пиши его как передачу дел: чат могут перенести в Codex или в новую сессию,`,
             `и новый агент увидит только файлы — прочитав этот, он должен продолжить без вопросов.`,
             ``,
-            `Полная переписка раз в час выгружается в \`_история_сессии/\` (делает дашборд) —`,
-            `это архив для поиска подробностей, а не замена этому файлу. \`AGENTS.md\` рядом —`,
+            `Общая переписка сохраняется дашбордом в \`_история_сессии/CC Dash — <ID карточки>.md\`.`,
+            `При продолжении прочитай состояние и конец переписки в этом архиве. \`AGENTS.md\` рядом —`,
             `симлинк на этот файл для Codex, его не трогать.`,
             ``,
           ].join("\n"));
@@ -7351,84 +8040,52 @@ end tell`;
         console.error(`[new-session] не удалось подготовить папку ${cwd}:`, e);
       }
       console.log(`[new-session] cwd=${cwd} resume=${resumeSid || "(new)"} rc=${rc}`);
-      // AppleScript: открыть preferred-терминал, запустить claude (или claude --resume), /rename, /remote-control, скрыть.
-      const nameEsc = name.replace(/"/g, '\\"');
-      const cwdEsc = cwd.replace(/"/g, '\\"');
-      // --permission-mode auto — новые/resume-сессии из дашборда сразу в auto-mode
-      // (как /rename и /remote-control прилетают автоматом первыми командами).
-      const claudeCmd = resumeSid
-        ? `claude --resume ${resumeSid} --permission-mode auto`
-        : "claude --permission-mode auto";
-      const term = preferredTerm();
-      let script: string;
-      if (term === "iTerm2") {
-        const renameBlock = resumeSid ? "" : `delay 8
-  tell newSession to write text "/rename ${nameEsc}"
-  delay 0.2
-  tell newSession to write text ""
-  delay 3`;
-        const rcBlock = rc
-          ? `tell newSession to write text "/remote-control"
-  delay 0.2
-  tell newSession to write text ""
-  delay 4`
-          : "";
-        script = `tell application "iTerm"
-  if (count of windows) = 0 then
-    set newWindow to create window with default profile
-    set newSession to current session of current tab of newWindow
-  else
-    tell current window
-      create tab with default profile
-    end tell
-    set newSession to current session of current tab of current window
-  end if
-  tell newSession to write text "cd \\"${cwdEsc}\\" && ${claudeCmd}"
-  ${renameBlock}
-  ${rcBlock}
-  delay 0.5
-end tell
-tell application "System Events"
-  try
-    set visible of process "iTerm2" to false
-  end try
-end tell
-return "ok"`;
-      } else {
-        const rcBlock = rc
-          ? `do script "/remote-control" in newTab\n  delay 0.2\n  do script "" in newTab\n  delay 4`
-          : "";
-        script = `tell application "System Events"
-  set prevApp to name of first process whose frontmost is true
-end tell
--- Без activate — Terminal не вылезает в фронт. do script откроет новое окно/вкладку, но мы сразу его спрячем.
-tell application "Terminal"
-  set newTab to do script "cd \\"${cwdEsc}\\" && ${claudeCmd}"
-  delay 8
-  ${resumeSid ? "" : `do script "/rename ${nameEsc}" in newTab
-  delay 0.2
-  do script "" in newTab
-  delay 3`}
-  ${rcBlock}
-  delay 0.5
-end tell
--- Спрятать Terminal (Cmd+H) и вернуть фронт тому приложению, в котором пользователь был (браузер).
-tell application "System Events"
-  try
-    set visible of process "Terminal" to false
-  end try
-end tell
-return "ok"`;
+      if (agent !== "claude") {
+        try {
+          if (!automationAllowedIn(cwd)) throw new Error("Не удалось открыть отдельную папку проекта");
+          ensureAgentsMd(cwd);
+          const sid = randomUUID();
+          const archivePath = await syncSessionArchive(sid, name, cwd, "", true);
+          const marker = newSessionArchiveMarker();
+          const prompt = `Ознакомься с правилами в CLAUDE.md в рабочей папке. Единый архив сессии: ${archivePath}. Жди первого задания пользователя. ${marker}`;
+          const startedAt = Date.now();
+          const tty = await openRestoreTab(agentLaunchCommand(agent, cwd, { prompt }));
+          const pid = await waitForAgentProcess(tty, agent);
+          if (!pid) throw new Error(`${AGENTS[agent].label} не запустился. Подробности во вкладке терминала`);
+          setSessionAgentState(sid, {
+            agent, cwd, tty, pid, standalone: true, dashboardTitle: name,
+            archivePath, agyMarker: agent === "agy" ? marker : undefined,
+            archiveMarker: agent === "agy" ? undefined : marker,
+            switchedAt: new Date(startedAt).toISOString(), switchedAtMs: startedAt, launchedAtMs: startedAt,
+          });
+          sessionMeta.set(sid, { cwd, tty, pid, title: name, jsonlPath: "" });
+          if (agent === "kimi") sendKimiStartupPrompt(tty, pid, kimiArchivePrompt(cwd, archivePath, marker, true), controlTerminal);
+          return Response.json({ ok: true, sessionId: sid });
+        } catch (error) {
+          return Response.json({ error: error instanceof Error ? error.message : String(error) }, { status: 500 });
+        }
       }
-      const proc = Bun.spawn(["osascript", "-e", script], { stdout: "pipe", stderr: "pipe" });
-      const [out, err] = await Promise.all([
-        new Response(proc.stdout).text(),
-        new Response(proc.stderr).text(),
-      ]);
-      await proc.exited;
-      console.log(`[new-session] name="${name}" rc=${rc} out="${out.trim()}" err="${err.trim()}"`);
-      if (err.trim() && proc.exitCode !== 0) return Response.json({ error: err.trim() }, { status: 500 });
-      return Response.json({ ok: true });
+      try {
+        const sid = resumeSid ?? randomUUID();
+        const jsonl = resumeSid ? join(PROJECTS_DIR, encodeSlug(cwd), resumeSid + ".jsonl") : "";
+        const archivePath = await syncSessionArchive(sid, name, cwd, jsonl, true);
+        const startedAt = Date.now();
+        const command = agentLaunchCommand("claude", cwd, {
+          sessionId: resumeSid ?? undefined, newClaudeId: resumeSid ? undefined : sid, nativeRemoteControl: rc, title: name,
+        });
+        const tty = await openRestoreTab(command, !resumeSid);
+        const pid = await waitForAgentProcess(tty, "claude");
+        if (!pid) throw new Error("Claude не запустился. Подробности во вкладке терминала");
+        setSessionAgentState(sid, {
+          agent: "claude", cwd, tty, pid, standalone: !resumeSid, dashboardTitle: name,
+          archivePath, archiveSources: jsonl ? [{ agent: "claude", path: jsonl }] : [],
+          switchedAt: new Date(startedAt).toISOString(), switchedAtMs: startedAt, launchedAtMs: startedAt,
+        });
+        sessionMeta.set(sid, { cwd, tty, pid, title: name, jsonlPath: jsonl });
+        return Response.json({ ok: true, sessionId: sid });
+      } catch (error) {
+        return Response.json({ error: error instanceof Error ? error.message : String(error) }, { status: 500 });
+      }
     }
     if (url.pathname === "/api/archived-sessions") {
       // Restricted-юзер не видит архивные сессии — это всегда чужие jsonl.
@@ -7548,7 +8205,8 @@ return "ok"`;
       if (!mainSessionSid) return Response.json({ ok: false, error: "no-main", message: "Главная сессия не назначена. Добавь в ~/.cc-dashboard/main-session.json." }, { status: 404 });
       // Проверить не жив ли уже — иначе получим дубль процесса
       const livePids = await gatherPidInfos();
-      const alive = livePids.some(p => p.sessionId === mainSessionSid);
+      const alive = livePids.some(p => p.tty && (p.sessionId === mainSessionSid || p.resumeSid === mainSessionSid))
+        || !!await verifyExternalTty(mainSessionSid);
       if (req.method === "GET") {
         return Response.json({ ok: true, sid: mainSessionSid, alive, term: preferredTerm() });
       }
@@ -7574,7 +8232,7 @@ return "ok"`;
       // не запускаем второй. Без этого два процесса пишут в один jsonl и в дашборде появляются
       // 2 карточки с одним title (случай Автоматизация 2026-08-22).
       const livePids = await gatherPidInfos();
-      if (livePids.some(p => p.sessionId === sid || p.resumeSid === sid)) {
+      if (livePids.some(p => p.tty && (p.sessionId === sid || p.resumeSid === sid))) {
         console.log(`[/restore] REJECT sid=${sid.slice(0,8)} — уже есть живой claude-процесс`);
         return Response.json({ error: "already-alive", message: "Сессия уже открыта — обнови страницу дашборда." }, { status: 409 });
       }
@@ -7584,6 +8242,51 @@ return "ok"`;
       const r = await restoreSession(sid, cwd, cleanTitle || undefined);
       if (!r.ok) return Response.json({ error: r.error }, { status: 500 });
       return Response.json({ ok: true });
+    }
+
+    const switchAgentMatch = url.pathname.match(/^\/api\/session\/([^/]+)\/switch-agent$/);
+    if (switchAgentMatch && req.method === "POST") {
+      if (isRestrictedUser(authedUser)) return Response.json({ error: "forbidden" }, { status: 403 });
+      const sid = switchAgentMatch[1];
+      const selfId = await getSelfSessionId();
+      if (selfId && sid === selfId) {
+        return Response.json({ error: "Нельзя переключить свою собственную сессию" }, { status: 400 });
+      }
+      const meta = sessionMeta.get(sid);
+      if (!meta) return Response.json({ error: "session not found" }, { status: 404 });
+      const liveTty = await verifiedTty(sid);
+      if (!liveTty) return Response.json({ error: "no tty — переключение возможно только для живых терминальных сессий" }, { status: 400 });
+      const body = await req.json().catch(() => ({})) as { agent?: string };
+      const targetAgent = String(body.agent ?? "").trim().toLowerCase();
+      if (!isValidAgent(targetAgent)) {
+        return Response.json({ error: "unknown agent: " + targetAgent }, { status: 400 });
+      }
+      if (switchingSessions.has(sid) || closingSessions.has(sid) || restoringSessions.has(sid)) {
+        return Response.json({ error: "Сессия уже переключается, закрывается или запускается" }, { status: 409 });
+      }
+      switchingSessions.add(sid);
+      try {
+        const title = (meta.jsonlPath ? await getTitleCached(sid, meta.jsonlPath) : null) ?? meta.title ?? "";
+        const savedModel = sessionModelOverride.get(sid)?.model;
+        console.log(`[/switch-agent sid=${sid.slice(0, 8)} tty=${liveTty}] -> ${targetAgent}`);
+        const r = await switchAgentInTerminal({
+          sid,
+          targetAgent,
+          liveTty,
+          cwd: meta.cwd,
+          title,
+          jsonlPath: meta.jsonlPath,
+          savedClaudeModel: savedModel,
+          deps: { controlTerminal, sendRawKey, preferredTerm, readTerminalContents: ttys => {
+            tuiContentsCache.at = 0;
+            return readAllTerminalContents(ttys);
+          } },
+        });
+        if (!r.ok) return Response.json({ error: r.error ?? "switch failed" }, { status: 500 });
+        return Response.json({ ok: true, agent: r.agent });
+      } finally {
+        switchingSessions.delete(sid);
+      }
     }
 
     if (url.pathname === "/api/transcribe" && req.method === "POST") {
@@ -7803,6 +8506,13 @@ return acc & "|||DEBUG|||winCount=" & winCount & " errs=" & errLog`;
       const sid = statusMatch[1];
       const meta = sessionMeta.get(sid);
       if (!meta) return Response.json({ error: "session not found" }, { status: 404 });
+      const state = getSessionAgentState(sid);
+      if (state && state.agent !== "claude") {
+        const activity = meta.tty ? readExternalActivity(state) : undefined;
+        const waitingForUser = meta.tty && await getTuiQuestion(meta.tty);
+        const status = waitingForUser ? "attention" : activity?.status ?? (meta.tty ? "unknown" : "idle");
+        return Response.json({ ...activity, status }, { headers: { "cache-control": "no-store" } });
+      }
       let claudeStatus: string | undefined;
       let claudeStatusAt: number | undefined;
       let lastBusyAt: number | undefined;
@@ -7846,6 +8556,12 @@ return acc & "|||DEBUG|||winCount=" & winCount & " errs=" & errLog`;
       const meta = sessionMeta.get(sid);
       if (!meta) return Response.json({ error: "session not found" }, { status: 404 });
       const msgs = meta.jsonlPath ? await readMessages(meta.jsonlPath) : [];
+      const extMsgs = readExternalMessages(sid);
+      const clEv = getSessionAgent(sid) === "claude" ? getClaudeEvents(sid) : [];
+      if (extMsgs.length || clEv.length) {
+        msgs.push(...extMsgs, ...clEv);
+        msgs.sort((a, b) => (a.ts || "").localeCompare(b.ts || ""));
+      }
       // Если в Terminal-вкладке висит живой AskUserQuestion-модал, которого ещё нет в jsonl,
       // дописываем его в конец фида как фейковую question-запись — чтобы фронт мог отрендерить.
       const liveQ = await getTuiQuestion(meta.tty);
@@ -7972,6 +8688,8 @@ return acc & "|||DEBUG|||winCount=" & winCount & " errs=" & errLog`;
       const rkTty = await verifiedTty(sid);
       if (!rkTty) return Response.json({ error: "no tty" }, { status: 400 });
       const res = await sendRawKey(rkTty, body.key as any);
+      tuiContentsCache.byTty.delete(rkTty);
+      tuiContentsCache.at = 0;
       if (res.ok) return Response.json({ ok: true });
       return Response.json({ error: res.error }, { status: 500 });
     }
@@ -7995,6 +8713,9 @@ return acc & "|||DEBUG|||winCount=" & winCount & " errs=" & errLog`;
     const sendMatch = url.pathname.match(/^\/api\/session\/([^/]+)\/send$/);
     if (sendMatch && req.method === "POST") {
       const sid = sendMatch[1];
+      if (switchingSessions.has(sid) || closingSessions.has(sid) || restoringSessions.has(sid)) {
+        return Response.json({ error: "Сессия переключается, закрывается или запускается" }, { status: 409 });
+      }
       const selfId = await getSelfSessionId();
       if (selfId && sid === selfId) {
         return Response.json({ error: "Это твоя собственная сессия — нельзя слать в неё через дашборд (зацикливание с /remote-control)" }, { status: 400 });
@@ -8005,8 +8726,9 @@ return acc & "|||DEBUG|||winCount=" & winCount & " errs=" & errLog`;
       // текст уйдёт в ЧУЖУЮ вкладку. Сверяем с живым процессом перед каждой отправкой.
       const liveTty = await verifiedTty(sid);
       if (!liveTty) return Response.json({ terminal: "none", error: "no tty — отправка возможна только для терминальных сессий" }, { status: 400 });
-      const body = await req.json().catch(() => ({})) as { text?: string };
+      const body = await req.json().catch(() => ({})) as { text?: string; effort?: string };
       const text = (body.text ?? "").toString();
+      const effort = typeof body.effort === "string" ? body.effort : undefined;
       if (!text.trim()) return Response.json({ error: "empty text" }, { status: 400 });
       console.log(`[${new Date().toLocaleTimeString("ru-RU")}] [/send sid=${sid.slice(0, 8)} tty=${liveTty} len=${text.length}] text="${text.slice(0, 80)}"`);
       // Если шлём /rename — сбрасываем кэш заголовка чтобы новое имя подхватилось быстро
@@ -8023,11 +8745,47 @@ return acc & "|||DEBUG|||winCount=" & winCount & " errs=" & errLog`;
         // на «последнюю» модель семейства. Полные claude-* id берём как есть, чтобы новые
         // модели работали без правки таблицы.
         const modelId = MODEL_ALIAS_TO_ID[alias]
-          ?? (/^claude-[a-z]+-[\d.-]+$/.test(alias) ? alias : undefined);
+          ?? (/^claude-[a-z]+-[\d.-]+$/.test(alias) ? alias : (getSessionAgent(sid) !== "claude" ? modelMatch[1] : undefined));
+        if (getSessionAgent(sid) === "codex") {
+          const r = await switchCodexModel({
+            sid,
+            liveTty,
+            modelAlias: modelMatch[1],
+            effort,
+            deps: { controlTerminal },
+          });
+          if (!r.ok) return Response.json({ terminal: preferredTerm(), error: r.error ?? "switch codex model failed" }, { status: 500 });
+          if (modelId) {
+            sessionModelOverride.set(sid, { model: modelId, at: Date.now() });
+            saveSessionModels();
+          }
+          return Response.json({ terminal: preferredTerm(), ok: true, verified: r.verified, label: r.label, effort: r.effort, submit: "sent" });
+        }
         if (modelId) {
           sessionModelOverride.set(sid, { model: modelId, at: Date.now() });
           saveSessionModels();  // fire-and-forget, переживёт рестарт дашборда
           console.log(`[/model override] sid=${sid} → ${modelId}`);
+        }
+        if (getSessionAgent(sid) === "kimi") {
+          const r = await switchKimiModel({
+            sid,
+            liveTty,
+            modelAlias: modelMatch[1],
+            effort,
+            deps: {
+              controlTerminal,
+              sendRawKey,
+              readTerminalContents: async (ttys) => {
+                tuiContentsCache.at = 0;
+                return readAllTerminalContents(ttys);
+              },
+            },
+          });
+          if (!r.ok) return Response.json({ terminal: preferredTerm(), error: r.error ?? "switch kimi model failed" }, { status: 500 });
+          return Response.json({ terminal: preferredTerm(), ok: true, verified: r.verified, label: r.label, effort: r.effort, submit: "sent" });
+        }
+        if (modelId) {
+          recordAgentEvent(sid, `↻ Модель переключена на ${modelId}`);
         }
       }
       // Если text начинается с `!` — это shell-bang Claude Code (выполнить как bash).
@@ -8180,7 +8938,7 @@ return out`;
     await new Promise(r => setTimeout(r, 800));
     try { process.kill(t.pid, 0); try { process.kill(t.pid, "SIGKILL"); } catch {} } catch {}
     // Попытка №1: restoreSession в iTerm
-    const r = await restoreSession(t.sid, t.cwd, t.title);
+    const r = await restoreSession(t.sid, t.cwd, t.title, true);
     if (!r.ok) {
       console.error(`[auto-migrate] restoreSession failed for ${t.sid.slice(0,8)}: ${r.error}`);
       skipped++;

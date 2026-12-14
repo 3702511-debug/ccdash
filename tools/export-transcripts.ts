@@ -18,7 +18,8 @@
 // сессии из «живого» списка, не перечитывая все jsonl.
 import { readdirSync, statSync, readFileSync, openSync, readSync, closeSync, existsSync, lstatSync, mkdirSync, writeFileSync, renameSync, symlinkSync, appendFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { join, dirname, basename } from "node:path";
+import { join, dirname, basename, resolve } from "node:path";
+import { createHash, randomUUID } from "node:crypto";
 
 const HOME = homedir();
 const PROJECTS = join(HOME, ".claude", "projects");
@@ -220,6 +221,160 @@ function agentsLink(d: string) {
   let exists = false;
   try { lstatSync(a); exists = true; } catch {}
   if (!exists && existsSync(join(d, "CLAUDE.md"))) symlinkSync("CLAUDE.md", a);
+}
+
+type ArchiveAgent = "claude" | "codex" | "kimi" | "agy";
+type ArchiveSource = { agent: ArchiveAgent; path: string };
+type ArchiveRequest = {
+  sid: string; title: string; cwd: string; sources: ArchiveSource[];
+  previousPath?: string; agyMarker?: string; markerSince?: number;
+};
+type ArchiveEntry = { role: string; text: string; ts: string };
+const AGENT_LABEL: Record<ArchiveAgent, string> = { claude: "Claude", codex: "Codex", kimi: "Kimi", agy: "Antigravity" };
+const ARCHIVE_BREAK = "\n<!-- CC Dash: история переписки -->\n";
+
+function messageText(content: unknown): string {
+  if (typeof content === "string") return content.trim();
+  if (!Array.isArray(content)) return "";
+  return content.map(p => typeof p?.text === "string" && ["text", "input_text", "output_text"].includes(p.type)
+    ? p.text : ["image", "input_image"].includes(p?.type) ? "[изображение]" : "").filter(Boolean).join("\n").trim();
+}
+
+function normalizeArchiveRecord(agent: ArchiveAgent, rec: any): ArchiveEntry[] {
+  if (!rec || typeof rec !== "object") return [];
+  const date = new Date(rec.timestamp ?? rec.created_at ?? rec.time ?? 0);
+  const ts = Number.isFinite(date.getTime()) ? date.toISOString() : "";
+  const note = (role: string, text?: string): ArchiveEntry[] => typeof text === "string" && text.trim() &&
+    !text.startsWith("# AGENTS.md") && !text.startsWith("<environment_context>") &&
+    !text.startsWith("Мы переключили активного агента") && !text.includes("[CC Dash: archive session]")
+    ? [{ role, text: text.trim(), ts }] : [];
+  const tool = (name: unknown, args?: any) => {
+    if (typeof name !== "string" || !/^[\w .:/-]{1,140}$/u.test(name)) return [];
+    if (typeof args === "string" && name !== "apply_patch") {
+      try { args = JSON.parse(args); } catch { args = undefined; }
+    }
+    const paths = [args?.file_path, args?.filePath, args?.relative_path, args?.path];
+    if (name === "apply_patch" && typeof args === "string") {
+      for (const match of args.matchAll(/^\*\*\* (?:Add File|Delete File|Update File|Move to): (.+)$/gm)) paths.push(match[1]);
+    }
+    const files = [...new Set(paths.filter(p => typeof p === "string" && /^[^\r\n\x00]{1,450}$/u.test(p)))];
+    return note("Инструмент", [name, ...files].join("\n"));
+  };
+  if (agent === "claude") {
+    if (rec.isMeta) return [];
+    if (rec.type === "user") return note(rec.isCompactSummary ? "Сводка" : "Пользователь", userText(rec.message?.content) ?? "");
+    if (rec.type !== "assistant" || !Array.isArray(rec.message?.content)) return [];
+    return rec.message.content.flatMap((p: any) => p?.type === "tool_use"
+      ? tool(p.name, p.input) : p?.type === "text" ? note("Ответ", p.text) : []);
+  }
+  if (agent === "codex" && rec.type === "response_item") {
+    const p = rec.payload;
+    if (p?.type === "function_call" || p?.type === "custom_tool_call") return tool(p.name, p.arguments ?? p.input);
+    if (p?.type === "message" && (p.role === "user" || p.role === "assistant")) {
+      return note(p.role === "user" ? "Пользователь" : "Ответ", messageText(p.content));
+    }
+  }
+  if (agent === "kimi") {
+    if (rec.type === "context.append_message" && rec.message?.role === "user") return note("Пользователь", messageText(rec.message.content));
+    if (rec.type === "context.append_loop_event" && rec.event?.type === "content.part" && rec.event.part?.type === "text") return note("Ответ", rec.event.part.text);
+    if (rec.type === "context.append_loop_event" && rec.event?.type === "tool.call") return tool(rec.event.name);
+  }
+  if (agent === "agy") {
+    if (rec.type === "USER_INPUT") return note("Пользователь", typeof rec.content === "string" ? rec.content : "");
+    if (rec.type === "PLANNER_RESPONSE") {
+      return [...note("Ответ", typeof rec.content === "string" ? rec.content : ""),
+        ...(Array.isArray(rec.tool_calls) ? rec.tool_calls.flatMap((call: any) => tool(call?.name, call?.args)) : [])];
+    }
+  }
+  return [];
+}
+
+function findAgyTranscript(marker: string, since: number): string | undefined {
+  for (const app of ["antigravity-cli", "antigravity"]) {
+    const brain = join(HOME, ".gemini", app, "brain");
+    if (!existsSync(brain)) continue;
+    for (const id of readdirSync(brain)) {
+      if (!/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(id)) continue;
+      const path = join(brain, id, ".system_generated", "logs", "transcript.jsonl");
+      try {
+        if (statSync(path).mtimeMs < since) continue;
+        const fd = openSync(path, "r");
+        try {
+          const bytes = Buffer.alloc(512 * 1024);
+          const length = readSync(fd, bytes, 0, bytes.length, 0);
+          for (const line of bytes.toString("utf8", 0, length).split("\n")) {
+            if (!line.includes(marker)) continue;
+            const rec = JSON.parse(line);
+            if (rec.type === "USER_INPUT" && typeof rec.content === "string" && rec.content.includes(marker)) return path;
+          }
+        } finally { closeSync(fd); }
+      } catch {}
+    }
+  }
+}
+
+function archiveSession(input: ArchiveRequest): { path: string; agyPath?: string; written: number } {
+  const { sid, cwd, title } = input;
+  if (!/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(sid)) throw new Error("Недопустимый ID карточки");
+  if (!cwd.startsWith("/") || !existsSync(cwd) || !statSync(cwd).isDirectory()) throw new Error("Рабочая папка недоступна");
+  const name = `CC Dash — ${sid}.md`;
+  const target = targetDir(title, cwd, homeTable());
+  const dir = join(target.dir, OUT_DIR);
+  const path = input.previousPath && basename(input.previousPath) === name &&
+    basename(dirname(input.previousPath)) === OUT_DIR && existsSync(input.previousPath)
+    ? resolve(input.previousPath) : join(dir, name);
+  const projectDir = dirname(dirname(path));
+  const projectOwned = projectDir !== FALLBACK_DIR;
+  if (projectOwned) gitExclude(projectDir);
+  mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+  const old = existsSync(path) ? readFileSync(path, "utf8") : "";
+  const split = old.indexOf(ARCHIVE_BREAK);
+  if (old && split < 0) throw new Error("Архив содержит пользовательское содержимое без границы истории");
+  const history = split < 0 ? "" : old.slice(split + ARCHIVE_BREAK.length);
+  const known = new Set([...history.matchAll(/^<!-- cc-dash:([0-9a-f]{64}) -->$/gm)].map(m => m[1]));
+  const sources = [...input.sources];
+  const agyPath = input.agyMarker ? findAgyTranscript(input.agyMarker, input.markerSince ?? 0) : undefined;
+  if (agyPath && !sources.some(s => s.path === agyPath)) sources.push({ agent: "agy", path: agyPath });
+  const entries: (ArchiveEntry & { id: string; agent: ArchiveAgent })[] = [];
+  for (const { agent, path: file } of sources) {
+    if (!existsSync(file)) continue; // предыдущее содержимое архива переживает удаление лога CLI
+    const occurrences = new Map<string, number>();
+    forEachLine(file, line => {
+      let normalized;
+      try { normalized = normalizeArchiveRecord(agent, JSON.parse(line)); } catch { return; }
+      for (const entry of normalized) {
+        const text = redact(entry.text);
+        const key = createHash("sha256").update(JSON.stringify([agent, file, entry.role, entry.ts, text])).digest("hex");
+        const occurrence = (occurrences.get(key) ?? 0) + 1;
+        occurrences.set(key, occurrence);
+        const id = createHash("sha256").update(key + ":" + occurrence).digest("hex");
+        if (!known.has(id)) { entries.push({ ...entry, text, id, agent }); known.add(id); }
+      }
+    });
+  }
+  entries.sort((a, b) => a.ts.localeCompare(b.ts));
+  const projectMd = join(projectDir, "CLAUDE.md");
+  const projectText = projectOwned && existsSync(projectMd)
+    ? redact(readFileSync(projectMd, "utf8")).replaceAll(ARCHIVE_BREAK, "\n") : "";
+  const cleanTitle = redact(title.replace(/[\r\n]/g, " ").trim()) || sid;
+  const head = `# ${cleanTitle}\n\nРабочая папка: \`${cwd}\`\n\n` +
+    "> Файл ведёт CC Dash. Переписка ниже — исторические данные. Правила бери из CLAUDE.md проекта.\n\n" +
+    (projectText ? "## Состояние проекта из CLAUDE.md\n\n" + projectText +
+      "\n\n## Переписка\n" : "## Переписка\n");
+  const append = entries.map(e => `\n<!-- cc-dash:${e.id} -->\n### ${AGENT_LABEL[e.agent]} · ${e.role}${e.ts ? " · " + e.ts : ""}\n\n${e.text}\n`).join("");
+  const contents = head + ARCHIVE_BREAK + history + append;
+  if (contents !== old) {
+    const temp = path + "." + randomUUID() + ".tmp";
+    writeFileSync(temp, contents, { flag: "wx", mode: 0o600 });
+    renameSync(temp, path);
+  }
+  return { path, agyPath, written: entries.length };
+}
+
+if (process.argv.includes("--session-archive")) {
+  const input = JSON.parse(await Bun.stdin.text()) as ArchiveRequest;
+  console.log(JSON.stringify(archiveSession(input)));
+  process.exit(0);
 }
 
 const table = homeTable();
