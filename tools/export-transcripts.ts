@@ -20,6 +20,7 @@ import { readdirSync, statSync, readFileSync, openSync, readSync, closeSync, exi
 import { homedir } from "node:os";
 import { join, dirname, basename, resolve } from "node:path";
 import { createHash, randomUUID } from "node:crypto";
+import { kimiVisibleUserText } from "../agents";
 
 const HOME = homedir();
 const PROJECTS = join(HOME, ".claude", "projects");
@@ -275,7 +276,9 @@ function normalizeArchiveRecord(agent: ArchiveAgent, rec: any): ArchiveEntry[] {
     }
   }
   if (agent === "kimi") {
-    if (rec.type === "context.append_message" && rec.message?.role === "user") return note("Пользователь", messageText(rec.message.content));
+    if (rec.type === "context.append_message" && rec.message?.role === "user") {
+      return note("Пользователь", kimiVisibleUserText(messageText(rec.message.content)));
+    }
     if (rec.type === "context.append_loop_event" && rec.event?.type === "content.part" && rec.event.part?.type === "text") return note("Ответ", rec.event.part.text);
     if (rec.type === "context.append_loop_event" && rec.event?.type === "tool.call") return tool(rec.event.name);
   }

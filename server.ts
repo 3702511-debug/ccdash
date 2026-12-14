@@ -53,7 +53,7 @@ const {
   newSessionArchiveMarker,
   rememberAgyTranscript,
   sendKimiStartupPrompt,
-  kimiArchivePrompt,
+  prepareKimiChatInput,
 } = await import(agentsPath) as typeof import("./agents");
 
 loadSessionAgents();
@@ -8059,7 +8059,7 @@ end tell`;
             switchedAt: new Date(startedAt).toISOString(), switchedAtMs: startedAt, launchedAtMs: startedAt,
           });
           sessionMeta.set(sid, { cwd, tty, pid, title: name, jsonlPath: "" });
-          if (agent === "kimi") sendKimiStartupPrompt(tty, pid, kimiArchivePrompt(cwd, archivePath, marker, true), controlTerminal);
+          if (agent === "kimi") sendKimiStartupPrompt(sid, controlTerminal, true);
           return Response.json({ ok: true, sessionId: sid });
         } catch (error) {
           return Response.json({ error: error instanceof Error ? error.message : String(error) }, { status: 500 });
@@ -8805,10 +8805,11 @@ return acc & "|||DEBUG|||winCount=" & winCount & " errs=" & errLog`;
       //  - "race" — параллельный /send удерживает активность tab'а, ждём чтобы отпустил
       //  - "none" — AppleScript при 30+ окнах иногда не успевает добежать до нужного tty
       //    и возвращает 'none' хотя tab физически жив. Повтор через 300мс обычно проходит.
-      let { result, stderr } = await controlTerminal(liveTty, "send", text);
+      const outgoing = prepareKimiChatInput(sid, text);
+      let { result, stderr } = await controlTerminal(liveTty, "send", outgoing);
       if (result === "race" || result === "none") {
         await new Promise(r => setTimeout(r, 300));
-        ({ result, stderr } = await controlTerminal(liveTty, "send", text));
+        ({ result, stderr } = await controlTerminal(liveTty, "send", outgoing));
       }
       if (result === "race") {
         return Response.json({ terminal: "race", error: `Не удалось удержать активность вкладки ttyS${liveTty.replace(/^.*ttys/, "")} — два сообщения в разные чаты одновременно. Повтори отправку через секунду.` }, { status: 500 });
@@ -8826,7 +8827,7 @@ return acc & "|||DEBUG|||winCount=" & winCount & " errs=" & errLog`;
       // устаревший meta.tty. Эвристика мимо: отправка срывалась и на коротких, когда
       // поверх промпта висел оверлей TUI. Теперь вместо угадывания проверяем факт —
       // опустела ли строка ввода, и дожимаем, пока не опустеет.
-      const submitState = await ensureSubmitted(liveTty, text);
+      const submitState = await ensureSubmitted(liveTty, outgoing);
       return Response.json({ terminal: result, pasteHint: true, submit: submitState });
     }
 

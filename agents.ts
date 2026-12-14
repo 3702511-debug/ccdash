@@ -209,7 +209,7 @@ function applyKimiEvent(feed: AgentFeed, rec: any, ts: string): void {
   if (rec.type === "turn.prompt") startTurn(feed, rec.turnId, ts);
   if (rec.type === "turn.ended") endTurn(feed, rec.turnId, ts);
   if (rec.type === "context.append_message" && rec.message?.role === "user") {
-    const text = visibleText(rec.message.content);
+    const text = kimiVisibleUserText(visibleText(rec.message.content));
     if (isChatText(text)) feed.messages.push({ role: "user", text, ts });
   }
   if (rec.type !== "context.append_loop_event" || !rec.event) return;
@@ -656,19 +656,44 @@ export function newSessionArchiveMarker(): string {
   return "[CC Dash: archive session] " + randomUUID();
 }
 
-export function kimiArchivePrompt(cwd: string, archive: string, marker: string, fresh = false): string {
+function kimiArchiveContext(cwd: string, archive: string, task: string): string {
   const path = relative(cwd, archive);
   const target = JSON.stringify(path.startsWith("../") ? archive : path);
-  const task = fresh ? "Прочитай CLAUDE.md и жди задания." : "Прочитай правила проекта и последние реплики, затем продолжи задачу.";
-  return `Архив карточки ${target}. ${task} ${marker}`;
+  return `Архив карточки ${target}. ${task}`;
 }
 
-export function sendKimiStartupPrompt(tty: string, pid: number, prompt: string, controlTerminal: SwitchDeps["controlTerminal"]): void {
+const kimiChatContext = " [CC Dash: context] ";
+const kimiChatSuffix = / \[CC Dash: context\] \[CC Dash: archive session\] [\da-f-]{36}(?: [^\r\n]*)?$/i;
+const kimiUserInput = new WeakSet<SessionAgentState>();
+
+export function kimiVisibleUserText(text: string): string {
+  return text.replace(kimiChatSuffix, "");
+}
+
+export function prepareKimiChatInput(sid: string, text: string): string {
+  const state = getSessionAgentState(sid);
+  if (state?.agent !== "kimi" || /^[/!]/.test(text.trimStart())) return text;
+  kimiUserInput.add(state);
+  if (!state.archiveMarker || resolveKimiWire(state)) return text;
+
+  // A real dashboard message can establish the binding even if Kimi missed the startup prompt.
+  const archive = state.archivePath ?? state.handoffPath;
+  const context = archive ? " " + kimiArchiveContext(state.cwd, archive,
+    "Перед ответом прочитай CLAUDE.md и последние реплики архива. Служебную метку в ответе не повторяй.") : "";
+  return text.trimEnd() + kimiChatContext + state.archiveMarker + context;
+}
+
+export function sendKimiStartupPrompt(sid: string, controlTerminal: SwitchDeps["controlTerminal"], fresh = false): void {
+  const state = getSessionAgentState(sid);
+  if (state?.agent !== "kimi" || !state.tty || !state.archivePath || !state.archiveMarker) return;
+  const { tty, pid, archivePath, archiveMarker, cwd } = state;
+  const task = fresh ? "Прочитай CLAUDE.md и жди задания." : "Прочитай правила проекта и последние реплики, затем продолжи задачу.";
+  const prompt = kimiArchiveContext(cwd, archivePath, task) + " " + archiveMarker;
   setTimeout(async () => {
     try {
-      if ((await findLiveExternalProcs()).some(p => p.tty === tty && p.pid === pid && p.agent === "kimi")) {
-        await controlTerminal(tty, "send", prompt);
-      }
+      const live = (await findLiveExternalProcs()).some(p => p.tty === tty && p.pid === pid && p.agent === "kimi");
+      if (!live || getSessionAgentState(sid) !== state || kimiUserInput.has(state) || resolveKimiWire(state)) return;
+      await controlTerminal(tty, "send", prompt);
     } catch (error) {
       console.warn("[archive] стартовый контекст Kimi:", error instanceof Error ? error.message : String(error));
     }
@@ -721,14 +746,21 @@ async function waitShellReady(tty: string, timeoutMs = 4500): Promise<boolean> {
 }
 
 /** Находит последний Kimi wire.jsonl, созданный для cwd после switchedAtMs. */
-function containsArchiveMarker(path: string, marker: string | undefined): boolean {
+function containsArchiveMarker(path: string, marker: string | undefined, scanAll = false): boolean {
   if (!marker) return true;
   try {
     const fd = openSync(path, "r");
     try {
       const buffer = Buffer.alloc(512 * 1024);
-      const length = readSync(fd, buffer, 0, buffer.length, 0);
-      return buffer.toString("utf8", 0, length).includes(marker);
+      const needle = Buffer.from(marker);
+      let position = 0;
+      let length: number;
+      do {
+        length = readSync(fd, buffer, 0, buffer.length, position);
+        if (buffer.subarray(0, length).includes(needle)) return true;
+        position += length - needle.length + 1;
+      } while (scanAll && length === buffer.length);
+      return false;
     } finally { closeSync(fd); }
   } catch { return false; }
 }
@@ -751,7 +783,7 @@ function findKimiWireForSession(cwd: string, afterMs: number, marker?: string): 
             const st = JSON.parse(readFileSync(statePath, "utf8"));
             const createdAt = st.createdAt ?? st.updatedAt ?? 0;
             const wire = join(rec.sessionDir, "agents", "main", "wire.jsonl");
-            if (createdAt >= afterMs - 1500 && (!best || createdAt < best.createdAt) && containsArchiveMarker(wire, marker)) {
+            if (createdAt >= afterMs - 1500 && (!best || createdAt < best.createdAt) && containsArchiveMarker(wire, marker, true)) {
               best = { directory: rec.sessionDir, createdAt };
             }
           }
@@ -804,6 +836,17 @@ function findCodexJsonl(afterMs: number, cwd?: string, marker?: string): string 
   }
 }
 
+function resolveKimiWire(st: SessionAgentState): string | null {
+  const known = st.kimiSessionDir ? join(st.kimiSessionDir, "agents", "main", "wire.jsonl") : undefined;
+  if (known && existsSync(known)) return known;
+  const path = findKimiWireForSession(st.cwd, st.switchedAtMs, st.archiveMarker);
+  if (path) {
+    st.kimiSessionDir = dirname(dirname(dirname(path)));
+    saveSessionAgents();
+  }
+  return path;
+}
+
 function externalFeed(st: SessionAgentState): AgentFeed | undefined {
   if (st.agent === "codex") {
     const known = st.codexJsonlPath;
@@ -816,14 +859,8 @@ function externalFeed(st: SessionAgentState): AgentFeed | undefined {
     return readAgentFeed(path, st.agent, st.switchedAt);
   }
   if (st.agent === "kimi") {
-    const known = st.kimiSessionDir ? join(st.kimiSessionDir, "agents", "main", "wire.jsonl") : undefined;
-    const path = known && existsSync(known) ? known : findKimiWireForSession(st.cwd, st.switchedAtMs, st.archiveMarker);
-    if (!path) return;
-    if (path !== known) {
-      st.kimiSessionDir = dirname(dirname(dirname(path)));
-      saveSessionAgents();
-    }
-    return readAgentFeed(path, st.agent, st.switchedAt);
+    const path = resolveKimiWire(st);
+    if (path) return readAgentFeed(path, st.agent, st.switchedAt);
   }
 }
 
@@ -1460,10 +1497,6 @@ export async function switchAgentInTerminal(params: {
 
   const newPid = await waitForAgentProcess(liveTty, targetAgent);
   if (!newPid) return { ok: false, agent: currentAgent, error: `${AGENTS[targetAgent].label} не запустился. Подробности во вкладке терминала` };
-  if (targetAgent === "kimi" && marker) {
-    sendKimiStartupPrompt(liveTty, newPid, kimiArchivePrompt(cwd, handoffPath, marker), deps.controlTerminal);
-  }
-
   setSessionAgentState(sid, {
     agent: targetAgent,
     switchedAt: new Date(nowMs).toISOString(),
@@ -1480,6 +1513,7 @@ export async function switchAgentInTerminal(params: {
     dashboardTitle: title || previous?.dashboardTitle,
     standalone: previous?.standalone,
   });
+  if (targetAgent === "kimi") sendKimiStartupPrompt(sid, deps.controlTerminal);
 
   return { ok: true, agent: targetAgent };
 }
