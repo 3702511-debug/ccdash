@@ -2191,6 +2191,7 @@ function parseTuiModal(text: string): OpenQuestion | null {
   const isSeparator = (l: string) => /^[─━═║│┃╮╭╯╰┌┐└┘╲╱]+$/.test(l);
   const optionRe = /^([›❯>●▸▶→])?\s*(?:\[(\d+)\]|(\d+)[.)])\s+(.+?)\s*$/;
   const idleOrTurnBelowRe = /^(?:[❯›>](?:\s*|\s+Ask Codex.*|\s+Type a message.*)$|✔\s+You approved|✗\s+You |▸?\s*Worked for \d+)/i;
+  const CLAUDE_STATUS_BAR_RE = /^⏵⏵|\(shift\+tab to cycle\)|^\? for shortcuts/i;
 
   let markerIdx = -1;
   let markerLineText = "";
@@ -2201,6 +2202,10 @@ function parseTuiModal(text: string): OpenQuestion | null {
     if (!trimmed) continue;
     if (isSeparator(trimmed)) continue;
     const unboxed = trimmed.replace(/^[│┃]\s*|\s*[│┃]$/g, "").trim();
+    // Строка состояния Claude под полем ввода («⏵⏵ auto mode on (shift+tab to cycle) · esc to interrupt»)
+    // во время работы содержит «esc to interrupt» — это не подсказка опроса. Пропускаем её и смотрим выше:
+    // пустая строка ввода «❯» значит, что опроса нет (20.12.2026, ложные опросы из нумерованных списков).
+    if (CLAUDE_STATUS_BAR_RE.test(unboxed)) continue;
     if (MODAL_FOOTER_RE.test(trimmed)) {
       if (!sawIdleBelow && nonEmptyBelow <= 8) {
         markerIdx = i;
@@ -2233,6 +2238,7 @@ function parseTuiModal(text: string): OpenQuestion | null {
       const trimmed = rawLines[i].replace(/\u00a0/g, " ").trim();
       if (!trimmed || isSeparator(trimmed)) continue;
       const unboxed = trimmed.replace(/^[│┃]\s*|\s*[│┃]$/g, "").trim();
+      if (CLAUDE_STATUS_BAR_RE.test(unboxed)) continue;
       if (idleOrTurnBelowRe.test(unboxed)) break;
       const om = optionRe.exec(trimmed);
       if (om) {
@@ -4777,52 +4783,16 @@ function nsReset() {
   nsName.readOnly = false;
   nsResumeState = null;
 }
-async function nsCheckExisting() {
-  const checkSequence = ++nsCheckSequence;
-  const cwd = nsCwd.value.trim();
-  if (!cwd || nsAgent.value !== "claude") {
-    nsResumeHint.style.display = "none";
-    nsName.classList.remove("locked"); nsName.readOnly = false;
-    // Remote Control остаётся включённым и locked — он обязателен для всех сессий, не разлочиваем.
-    nsApply.textContent = "Создать";
-    nsApply.disabled = false;
-    nsResumeState = null;
-    return;
-  }
-  try {
-    const res = await fetch("/api/check-existing?cwd=" + encodeURIComponent(cwd));
-    const info = await res.json();
-    if (checkSequence !== nsCheckSequence) return;
-    if (!info.exists) {
-      nsResumeHint.style.display = "none";
-      nsName.classList.remove("locked"); nsName.readOnly = false;
-      // Remote Control остаётся включённым и locked — он обязателен для всех сессий, не разлочиваем.
-      nsApply.textContent = "Создать";
-      nsApply.disabled = false;
-      nsResumeState = null;
-      return;
-    }
-    nsResumeState = info;
-    if (info.hasLivePid) {
-      // Уже открыта в Terminal
-      nsResumeHint.className = "ns-resume-hint warn";
-      nsResumeHint.textContent = "⚠ В этой папке уже запущена терминальная сессия (sid " + info.sid.slice(0,8) + "). Открой её карточку — дублировать нельзя.";
-      nsResumeHint.style.display = "block";
-      nsApply.disabled = true;
-      nsApply.textContent = "Создать";
-    } else {
-      nsResumeHint.className = "ns-resume-hint";
-      const titleText = info.title || ("сессия " + info.sid.slice(0, 8));
-      nsResumeHint.textContent = "↩ Будет восстановлена существующая сессия «" + titleText + "». Имя сохранится, Remote Control включится автоматически.";
-      nsResumeHint.style.display = "block";
-      nsName.value = titleText;
-      nsName.classList.add("locked"); nsName.readOnly = true;
-      nsRcToggle.classList.add("on");
-      nsRcToggle.classList.add("locked"); nsRcRow.style.pointerEvents = "none";
-      nsApply.textContent = "Восстановить";
-      nsApply.disabled = false;
-    }
-  } catch {}
+function nsCheckExisting() {
+  // Показываем, какая папка будет создана: новая сессия = новая подпапка с её названием.
+  let base = nsCwd.value.trim() || "~";
+  if (base.length > 1 && base.endsWith("/")) base = base.slice(0, -1);
+  const name = nsName.value.trim();
+  nsResumeHint.className = "ns-resume-hint";
+  nsResumeHint.textContent = name
+    ? "📁 Будет создана новая папка " + base + "/" + name + " и в ней новый чат."
+    : "📁 В выбранной папке будет создана подпапка с названием сессии.";
+  nsResumeHint.style.display = "block";
 }
 let nsCheckTimer = null;
 nsAgent.addEventListener("change", () => {
@@ -4834,6 +4804,7 @@ nsCwd.addEventListener("input", () => {
   clearTimeout(nsCheckTimer);
   nsCheckTimer = setTimeout(nsCheckExisting, 400);
 });
+nsName.addEventListener("input", nsCheckExisting);
 newSessionBtn.addEventListener("click", () => {
   nsReset();
   nsModal.style.display = "flex";
@@ -4858,6 +4829,7 @@ function buildFolderList() {
     el.addEventListener("click", () => {
       nsCwd.value = el.dataset.path;
       nsFolderList.style.display = "none";
+      nsCheckExisting();
     });
   });
 }
@@ -4875,6 +4847,7 @@ document.getElementById("ns-folder-btn").addEventListener("click", async (e) => 
     if (d.path) {
       nsCwd.value = d.path;
       nsFolderList.style.display = "none";
+      nsCheckExisting();
     } else if (d.cancelled) {
       // пользователь нажал Cancel в Finder — ничего не делаем
     } else if (d.error) {
@@ -7906,11 +7879,18 @@ end tell`;
         if (!isValidAgent(agent)) return Response.json({ error: "Неизвестный агент" }, { status: 400 });
         if (!name) return Response.json({ error: "Название обязательно" }, { status: 400 });
         if (!/^[\p{L}\p{N} _.\-]+$/u.test(name)) return Response.json({ error: "Название содержит недопустимые символы" }, { status: 400 });
+        if (name.startsWith(".")) return Response.json({ error: "Название не может начинаться с точки" }, { status: 400 });
         const expandedCwd = cwdRaw.startsWith("~") ? cwdRaw.replace(/^~/, homedir()) : cwdRaw;
-        if (agent !== "claude" && !expandedCwd.startsWith("/")) {
+        if (!expandedCwd.startsWith("/")) {
           return Response.json({ error: "Укажи абсолютный путь к папке проекта" }, { status: 400 });
         }
-        const cwd = agent === "claude" ? expandedCwd : resolve(expandedCwd);
+        // Новая сессия — всегда новая подпапка с её названием внутри выбранной папки и новый чат
+        // (решение Артёма 20.12.2026). Старые чаты папки не подхватываются: раньше сервер молча
+        // продолжал последний неактивный чат и переименовывал его. Продолжить старый — «Разбудить».
+        const cwd = join(resolve(expandedCwd), name);
+        if (existsSync(cwd)) {
+          return Response.json({ error: "Папка «" + name + "» здесь уже есть — выбери другое название" }, { status: 409 });
+        }
         if (agent !== "claude") {
           if ((existsSync(cwd) && !automationAllowedIn(cwd)) || cwd === homedir()) {
             return Response.json({ error: "Для автоматического режима нужна отдельная папка проекта" }, { status: 400 });
@@ -7919,58 +7899,7 @@ end tell`;
             return Response.json({ error: error instanceof Error ? error.message : String(error) }, { status: 400 });
           }
         }
-        // Ищем существующий jsonl в этой папке БЕЗ живого Terminal-pid — берём для resume.
-        // Так подхватываем desktop-сессии (или прошлые терминальные, которые закрыли).
-        let resumeSid: string | null = null;
-        try {
-          if (agent === "claude") {
-          const encoded = cwd.replace(/[^a-zA-Z0-9]/g, "-");
-          const projectDir = join(PROJECTS_DIR, encoded);
-          const files = await readdir(projectDir).catch(() => [] as string[]);
-          const livePidSids = new Set((await gatherPidInfos()).map(p => p.sessionId).filter(Boolean));
-          const cutoff = Date.now() - 30 * 24 * 60 * 60 * 1000;  // не старее 30 дней
-          let best: { sid: string; mtime: number } | null = null;
-          for (const f of files) {
-            if (!f.endsWith(".jsonl")) continue;
-            const sid = f.replace(/\.jsonl$/, "");
-            if (livePidSids.has(sid)) continue;
-            try {
-              const filePath = join(projectDir, f);
-              const st = await stat(filePath);
-              if (st.mtimeMs < cutoff) continue;
-              // Проверка содержимого: пропускаем jsonl без реальных user-сообщений
-              const head = await readHead(filePath, 16 * 1024);
-              const lines = head.split("\n").filter(l => l.trim().startsWith("{"));
-              let hasRealUserMsg = false;
-              for (const line of lines) {
-                try {
-                  const r = JSON.parse(line);
-                  if (r.type !== "user") continue;
-                  const c = r.message?.content;
-                  const text = typeof c === "string" ? c : (Array.isArray(c) ? c.filter((x: any) => x?.type === "text").map((x: any) => x.text || "").join("") : "");
-                  if (text.trim() && !text.startsWith("<command-") && !text.startsWith("<system-reminder")) {
-                    hasRealUserMsg = true;
-                    break;
-                  }
-                } catch {}
-              }
-              if (!hasRealUserMsg) continue;
-              if (!best || st.mtimeMs > best.mtime) best = { sid, mtime: st.mtimeMs };
-            } catch {}
-          }
-          if (best) resumeSid = best.sid;
-        }
-      } catch {}
-      // Если resume — автоматически включаем /remote-control, чтобы terminal + Claude.app + dashboard
-      // могли работать в тандеме на одной сессии (как ты просил).
-      if (resumeSid) rc = true;
-      // Защита: если для resumeSid уже есть живой терминальный pid — отказ (нельзя дублировать)
-      if (resumeSid) {
-        const livePids = await gatherPidInfos();
-        if (livePids.some(p => p.tty && (p.sessionId === resumeSid || p.resumeSid === resumeSid)) || await verifyExternalTty(resumeSid)) {
-          return Response.json({ error: "Эта сессия уже открыта в терминале — нельзя дублировать. Открой её карточку в дашборде." }, { status: 409 });
-        }
-      }
+        const resumeSid: string | null = null;
       // Каждая сессия живёт в своей папке со своим CLAUDE.md — иначе рабочие файлы
       // расползаются по диску, а при удалении jsonl (Claude Code чистит их по
       // cleanupPeriodDays) от сессии не остаётся вообще ничего. CLAUDE.md автозагружается
