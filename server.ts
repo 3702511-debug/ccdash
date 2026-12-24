@@ -353,8 +353,11 @@ const headlessCache = new Map<string, boolean>();
 async function isHeadlessOrSidechain(jsonlPath: string): Promise<boolean> {
   if (headlessCache.has(jsonlPath)) return headlessCache.get(jsonlPath)!;
   let res = false;
+  let headComplete = false;
   try {
-    const head = await Bun.file(jsonlPath).slice(0, 4096).text();
+    const file = Bun.file(jsonlPath);
+    headComplete = file.size >= 4096;
+    const head = await file.slice(0, 4096).text();
     for (const line of head.split("\n").slice(0, 10)) {
       if (!line.trim().startsWith("{")) continue;
       try {
@@ -372,7 +375,10 @@ async function isHeadlessOrSidechain(jsonlPath: string): Promise<boolean> {
       } catch {}
     }
   } catch {}
-  headlessCache.set(jsonlPath, res);
+  // «Не headless» запоминаем только по полностью записанной голове. Иначе опрос, попавший
+  // между первыми строками нового `claude -p`, навсегда запоминал false, и разовый запуск
+  // висел в дашборде карточкой с путём вместо названия.
+  if (res || headComplete) headlessCache.set(jsonlPath, res);
   return res;
 }
 
@@ -875,7 +881,7 @@ interface CachedPidInfo {
 const pidInfoCache = new Map<number, CachedPidInfo>();
 const PID_CACHE_TTL_MS = 10_000;
 
-async function readPidMetadata(pid: number): Promise<{ sessionId: string; name: string; cwd: string; status: string; updatedAt: number } | null> {
+async function readPidMetadata(pid: number): Promise<{ sessionId: string; name: string; cwd: string; status: string; updatedAt: number; entrypoint: string } | null> {
   try {
     const fp = join(homedir(), ".claude", "sessions", `${pid}.json`);
     const data = await Bun.file(fp).json();
@@ -887,6 +893,7 @@ async function readPidMetadata(pid: number): Promise<{ sessionId: string; name: 
       // эвристик по jsonl и AppleScript spinner-парсинга. Используем как источник правды.
       status: typeof data?.status === "string" ? data.status : "",
       updatedAt: typeof data?.updatedAt === "number" ? data.updatedAt : 0,
+      entrypoint: typeof data?.entrypoint === "string" ? data.entrypoint : "",
     };
   } catch { return null; }
 }
@@ -904,6 +911,8 @@ async function gatherPidInfos(): Promise<PidInfo[]> {
     // claudeStatus читаем ВСЕГДА (даже из cache) — это real-time live-статус от claude.
     // Остальные поля (cwd, tty, sessionId) можно из cache, они меняются редко.
     const liveMeta = await readPidMetadata(pid);
+    // Разовый `claude -p` / SDK-запуск — не чат (findClaudePids ловит только длинное --print).
+    if (liveMeta?.entrypoint === "sdk-cli") return;
     const claudeStatus = liveMeta?.status;
     const claudeStatusAt = liveMeta?.updatedAt;
     // Hysteresis: запоминаем когда последний раз видели busy. Это позволит status логике

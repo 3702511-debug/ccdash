@@ -745,6 +745,17 @@ async function waitShellReady(tty: string, timeoutMs = 4500): Promise<boolean> {
   return false;
 }
 
+/** Набирает команду запуска в shell, который только что вернулся после выхода агента.
+ *  Codex перед выходом опрашивает терминал, и ответ (`ESC[?64;1;2;…c`) может прийти уже
+ *  в строку ввода bash: команда склеивалась в `64;1;…;52ccd '…' && claude …` и не запускалась.
+ *  Ждём запоздавшие ответы и чистим строку через Ctrl+U тем же вводом, что и команда. */
+export async function sendLaunchCommand(
+  controlTerminal: SwitchDeps["controlTerminal"], tty: string, command: string,
+): Promise<{ result: string; stderr: string }> {
+  await new Promise(r => setTimeout(r, 300));
+  return controlTerminal(tty, "send", "\x15" + command);
+}
+
 /** Находит последний Kimi wire.jsonl, созданный для cwd после switchedAtMs. */
 function containsArchiveMarker(path: string, marker: string | undefined, scanAll = false): boolean {
   if (!marker) return true;
@@ -1203,7 +1214,7 @@ export async function switchKimiModel(params: {
   const launchCmd = agentLaunchCommand("kimi", st.cwd, {
     sessionId: kimiSid || undefined, model: modelAlias, projectAutomation: automationAllowedIn(st.cwd),
   });
-  const res = await deps.controlTerminal(liveTty, "send", launchCmd);
+  const res = await sendLaunchCommand(deps.controlTerminal, liveTty, launchCmd);
   if (res.stderr || res.result === "none") {
     recordAgentEvent(sid, `⚠ Ошибка запуска Kimi с моделью ${fullLabel}`);
     return { ok: false, verified: false, label: fullLabel, error: res.stderr || "Вкладка терминала не найдена" };
@@ -1340,7 +1351,7 @@ export async function switchCodexModel(params: {
     projectAutomation: automationAllowedIn(st.cwd),
   });
 
-  const res = await deps.controlTerminal(liveTty, "send", launchCmd);
+  const res = await sendLaunchCommand(deps.controlTerminal, liveTty, launchCmd);
   if (res.stderr || res.result === "none") {
     recordAgentEvent(sid, `⚠ Ошибка запуска Codex с моделью ${displayLabel}`);
     return { ok: false, verified: false, label: displayLabel, error: res.stderr || "Вкладка терминала не найдена" };
@@ -1490,7 +1501,7 @@ export async function switchAgentInTerminal(params: {
     prompt: handoffPrompt,
     projectAutomation: automationAllowedIn(cwd),
   });
-  const launchRes = await deps.controlTerminal(liveTty, "send", launchCmd);
+  const launchRes = await sendLaunchCommand(deps.controlTerminal, liveTty, launchCmd);
   if (launchRes.stderr || launchRes.result === "none") {
     return { ok: false, agent: currentAgent, error: launchRes.stderr || "Вкладка терминала не найдена" };
   }
