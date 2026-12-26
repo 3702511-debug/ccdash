@@ -1569,113 +1569,165 @@ function compactToolResult(item: any): string {
   return `✓ ${text}`;
 }
 
-async function readMessages(jsonlPath: string, limitBytes = 256 * 1024): Promise<Message[]> {
-  // Adaptive: стартуем с limitBytes (или с полного размера файла, если он меньше), при недостатке user/assistant
-  // расширяем окно до 16МБ. Без этого маленькие jsonl'ы (< 256КБ) пропускали первое чтение из-за условия.
-  const file = Bun.file(jsonlPath);
-  const totalSize = file.size;
-  let win = Math.min(limitBytes, Math.max(totalSize, 4096));
-  let messages: Message[] = [];
-  let firstPass = true;
-  while (firstPass || (messages.length < 5 && win < 16 * 1024 * 1024)) {
-    firstPass = false;
-    const text = await readTail(jsonlPath, win);
-    const lines = text.split("\n").filter(l => l.trim().startsWith("{"));
-    messages = [];
-    for (const line of lines) {
-      let rec: any;
-      try { rec = JSON.parse(line); } catch { continue; }
-      const ts = rec.timestamp ?? "";
-      if (rec.type === "user") {
-        const content = rec.message?.content;
-        if (typeof content === "string") {
-          // Служебные slash-команды и local-command обёртки не показываем в ленте — это не разговор,
-          // а управление (смена модели через кнопку/TUI, переименование). stripNoise убирает
-          // <local-command-*>, <command-*> обёртки; если после стрипа пусто ИЛИ остался голый
-          // /model|/rename — пропускаем запись целиком. Юзер видит результат (label / title), не команду.
-          const cleaned = stripNoise(content);
-          if (!cleaned || /^\s*\/(model|rename|exit)\b/i.test(cleaned)) continue;
-          messages.push({ role: "user", text: cleaned, ts });
-        } else if (Array.isArray(content)) {
-          const texts: string[] = [];
-          for (const item of content) {
-            if (item?.type === "text" && typeof item.text === "string") texts.push(item.text);
-            else if (item?.type === "tool_result") messages.push({ role: "tool", text: compactToolResult(item), ts });
+const FEED_REPLIES = 20;                       // сколько реплик показываем в ленте
+const FEED_MAX_STEPS = 150;                    // и не больше стольких рабочих шагов между ними
+const FEED_MAX_WINDOW = 64 * 1024 * 1024;
+
+const isReply = (m: Message) => m.role === "user" || m.role === "assistant" || m.role === "question";
+
+interface FeedCache {
+  offset: number;                              // до какого байта файл уже разобран (граница строки)
+  complete: boolean;                           // файл прочитан с самого начала
+  messages: Message[];
+}
+const feedCache = new Map<string, FeedCache>();
+
+/** Разбирает строки jsonl и дописывает реплики и рабочие шаги в messages. */
+function parseFeedLines(text: string, messages: Message[]): void {
+  const answers = new Map<string, string>();   // toolUseId → ответ на вопрос
+  for (const line of text.split("\n")) {
+    if (!line.trim().startsWith("{")) continue;
+    let rec: any;
+    try { rec = JSON.parse(line); } catch { continue; }
+    // Сводка после сжатия и служебные вставки записаны как user, но пользователь их не писал.
+    if (rec.isCompactSummary || rec.isMeta) continue;
+    const ts = rec.timestamp ?? "";
+    if (rec.type === "user") {
+      const content = rec.message?.content;
+      if (typeof content === "string") {
+        // Служебные slash-команды и local-command обёртки не показываем в ленте — это не разговор,
+        // а управление (смена модели через кнопку/TUI, переименование). stripNoise убирает
+        // <local-command-*>, <command-*> обёртки; если после стрипа пусто ИЛИ остался голый
+        // /model|/rename — пропускаем запись целиком. Юзер видит результат (label / title), не команду.
+        const cleaned = stripNoise(content);
+        if (!cleaned || /^\s*\/(model|rename|exit)\b/i.test(cleaned)) continue;
+        messages.push({ role: "user", text: cleaned, ts });
+      } else if (Array.isArray(content)) {
+        const texts: string[] = [];
+        for (const item of content) {
+          if (item?.type === "text" && typeof item.text === "string") texts.push(item.text);
+          else if (item?.type === "tool_result") messages.push({ role: "tool", text: compactToolResult(item), ts });
+        }
+        if (texts.length) {
+          const joined = stripNoise(texts.join("\n"));
+          if (joined && !/^\s*\/(model|rename)\b/i.test(joined)) {
+            messages.push({ role: "user", text: joined, ts });
           }
-          if (texts.length) {
-            const joined = stripNoise(texts.join("\n"));
-            if (joined && !/^\s*\/(model|rename)\b/i.test(joined)) {
-              messages.push({ role: "user", text: joined, ts });
+        }
+      }
+    } else if (rec.type === "assistant") {
+      const content = rec.message?.content;
+      if (Array.isArray(content)) {
+        for (const item of content) {
+          if (item?.type === "text" && typeof item.text === "string" && item.text.trim().length) {
+            messages.push({ role: "assistant", text: item.text, ts });
+          } else if (item?.type === "tool_use" && item?.name === "AskUserQuestion") {
+            // Render AskUserQuestion as a structured "question" message — frontend shows clickable options
+            const q = item?.input?.questions?.[0];
+            if (q && typeof q.question === "string" && Array.isArray(q.options)) {
+              messages.push({
+                role: "question",
+                text: q.question,
+                ts,
+                question: {
+                  toolUseId: item.id,
+                  question: q.question,
+                  header: q.header,
+                  multiSelect: !!q.multiSelect,
+                  options: q.options.map((o: any) => ({ label: String(o.label ?? ""), description: o.description })),
+                  answered: false,
+                },
+              });
             }
-          }
-        }
-      } else if (rec.type === "assistant") {
-        const content = rec.message?.content;
-        if (Array.isArray(content)) {
-          for (const item of content) {
-            if (item?.type === "text" && typeof item.text === "string" && item.text.trim().length) {
-              messages.push({ role: "assistant", text: item.text, ts });
-            } else if (item?.type === "tool_use" && item?.name === "AskUserQuestion") {
-              // Render AskUserQuestion as a structured "question" message — frontend shows clickable options
-              const q = item?.input?.questions?.[0];
-              if (q && typeof q.question === "string" && Array.isArray(q.options)) {
-                messages.push({
-                  role: "question",
-                  text: q.question,
-                  ts,
-                  question: {
-                    toolUseId: item.id,
-                    question: q.question,
-                    header: q.header,
-                    multiSelect: !!q.multiSelect,
-                    options: q.options.map((o: any) => ({ label: String(o.label ?? ""), description: o.description })),
-                    answered: false,
-                  },
-                });
-              }
-            } else if (item?.type === "tool_use") {
-              messages.push({ role: "tool", text: compactToolUse(item), ts });
-            }
+          } else if (item?.type === "tool_use") {
+            messages.push({ role: "tool", text: compactToolUse(item), ts });
           }
         }
       }
     }
-    // Pass 2: mark questions as answered if a matching tool_result is present in the same window
-    // (Re-scan the source lines to find tool_results whose tool_use_id matches a question.)
-    const answers = new Map<string, string>(); // toolUseId → answer label
-    for (const line of lines) {
-      let rec: any;
-      try { rec = JSON.parse(line); } catch { continue; }
-      if (rec.type !== "user") continue;
-      const c = rec.message?.content;
-      if (!Array.isArray(c)) continue;
-      for (const item of c) {
-        if (item?.type === "tool_result" && typeof item.tool_use_id === "string") {
-          // tool_result content may be string with answer info; also rec.toolUseResult.answers
-          let ans = "";
-          const txt = typeof item.content === "string" ? item.content
-                    : Array.isArray(item.content) ? item.content.map((x: any) => x?.text ?? "").join("") : "";
-          const m = txt.match(/"([^"]+)"="([^"]+)"/);
-          if (m) ans = m[2];
-          if (!ans && rec.toolUseResult?.answers) {
-            const vals = Object.values(rec.toolUseResult.answers);
-            if (vals.length) ans = String(vals[0]);
-          }
-          if (ans) answers.set(item.tool_use_id, ans);
-          else answers.set(item.tool_use_id, "(answered)");
-        }
+    if (rec.type !== "user" || !Array.isArray(rec.message?.content)) continue;
+    for (const item of rec.message.content) {
+      if (item?.type !== "tool_result" || typeof item.tool_use_id !== "string") continue;
+      let ans = "";
+      const txt = typeof item.content === "string" ? item.content
+                : Array.isArray(item.content) ? item.content.map((x: any) => x?.text ?? "").join("") : "";
+      const m = txt.match(/"([^"]+)"="([^"]+)"/);
+      if (m) ans = m[2];
+      if (!ans && rec.toolUseResult?.answers) {
+        const vals = Object.values(rec.toolUseResult.answers);
+        if (vals.length) ans = String(vals[0]);
       }
+      answers.set(item.tool_use_id, ans || "(answered)");
     }
-    for (const m of messages) {
-      if (m.role === "question" && m.question) {
-        const a = answers.get(m.question.toolUseId);
-        if (a) { m.question.answered = true; m.question.answeredWith = a === "(answered)" ? undefined : a; }
-      }
-    }
-    if (win >= totalSize) break;
-    win *= 4;
   }
-  return messages.slice(-50);
+  if (!answers.size) return;
+  for (const m of messages) {
+    if (m.role !== "question" || !m.question) continue;
+    const a = answers.get(m.question.toolUseId);
+    if (a) { m.question.answered = true; m.question.answeredWith = a === "(answered)" ? undefined : a; }
+  }
+}
+
+/** Хвост ленты: последние FEED_REPLIES реплик и рабочие шаги между ними. */
+function trimFeed(messages: Message[]): Message[] {
+  let replies = 0, start = 0;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    if (isReply(messages[i]) && ++replies === FEED_REPLIES) { start = i; break; }
+  }
+  const tail = messages.slice(start);
+  let extra = tail.filter(m => !isReply(m)).length - FEED_MAX_STEPS;
+  return extra > 0 ? tail.filter(m => isReply(m) || extra-- <= 0) : tail;
+}
+
+/**
+ * Лента Claude. Окно раздвигаем, пока не наберём FEED_REPLIES реплик: рабочие шаги не считаем,
+ * иначе несколько длинных чтений вытесняют весь разговор. Дальше читаем только дописанное.
+ */
+async function readMessages(jsonlPath: string): Promise<{ messages: Message[]; complete: boolean }> {
+  const file = Bun.file(jsonlPath);
+  const size = file.size;
+  let cache = feedCache.get(jsonlPath);
+  if (cache && size < cache.offset) cache = undefined;   // файл заменили
+  if (cache && size > cache.offset) {
+    const from = cache.offset;
+    const bytes = new Uint8Array(await file.slice(from, size).arrayBuffer());
+    const end = bytes.lastIndexOf(10) + 1;               // недописанную строку оставляем на следующий раз
+    // Пока читали, параллельный запрос мог уже разобрать этот кусок.
+    if (end > 0 && cache.offset === from) {
+      parseFeedLines(new TextDecoder().decode(bytes.subarray(0, end)), cache.messages);
+      cache.offset = from + end;
+      cache.messages = trimFeed(cache.messages);
+    }
+  }
+  if (!cache) {
+    let win = 256 * 1024;
+    while (true) {
+      const start = Math.max(0, size - win);
+      const bytes = new Uint8Array(await file.slice(start, size).arrayBuffer());
+      const end = bytes.lastIndexOf(10) + 1;
+      const head = start === 0 ? 0 : bytes.indexOf(10) + 1;
+      const messages: Message[] = [];
+      parseFeedLines(new TextDecoder().decode(bytes.subarray(head, Math.max(head, end))), messages);
+      if (start === 0 || win >= FEED_MAX_WINDOW || messages.filter(isReply).length >= FEED_REPLIES) {
+        cache = { offset: start + end, complete: start === 0, messages: trimFeed(messages) };
+        break;
+      }
+      win *= 4;
+    }
+    feedCache.set(jsonlPath, cache);
+  }
+  return { messages: [...cache.messages], complete: cache.complete };
+}
+
+/** Общая лента всех агентов: сначала сортируем по времени, потом берём хвост. */
+function mergeFeed(claude: { messages: Message[]; complete: boolean }, other: Message[]): Message[] {
+  // Если реплик Claude не набралось даже в предельном окне, более старое от других агентов
+  // не показываем: между ним и загруженным осталась бы дыра.
+  const enough = claude.complete || claude.messages.filter(isReply).length >= FEED_REPLIES;
+  const from = enough ? "" : claude.messages[0]?.ts || "";
+  const all = [...claude.messages, ...other.filter(m => (m.ts || "") >= from)];
+  all.sort((a, b) => (a.ts || "").localeCompare(b.ts || ""));
+  return trimFeed(all);
 }
 
 const APPLESCRIPT_BODY = `on run argv
@@ -8493,13 +8545,9 @@ return acc & "|||DEBUG|||winCount=" & winCount & " errs=" & errLog`;
       const sid = messagesMatch[1];
       const meta = sessionMeta.get(sid);
       if (!meta) return Response.json({ error: "session not found" }, { status: 404 });
-      const msgs = meta.jsonlPath ? await readMessages(meta.jsonlPath) : [];
-      const extMsgs = readExternalMessages(sid);
+      const claudeFeed = meta.jsonlPath ? await readMessages(meta.jsonlPath) : { messages: [], complete: true };
       const clEv = getSessionAgent(sid) === "claude" ? getClaudeEvents(sid) : [];
-      if (extMsgs.length || clEv.length) {
-        msgs.push(...extMsgs, ...clEv);
-        msgs.sort((a, b) => (a.ts || "").localeCompare(b.ts || ""));
-      }
+      const msgs = mergeFeed(claudeFeed, [...readExternalMessages(sid), ...clEv] as Message[]);
       // Если в Terminal-вкладке висит живой AskUserQuestion-модал, которого ещё нет в jsonl,
       // дописываем его в конец фида как фейковую question-запись — чтобы фронт мог отрендерить.
       const liveQ = await getTuiQuestion(meta.tty);
