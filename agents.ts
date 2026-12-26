@@ -407,6 +407,8 @@ export function agentLaunchCommand(agent: AgentKind, cwd: string, options: {
   } else if (agent === "codex") {
     if (sessionId) args.push("resume");
     args.push("--no-daemon");
+    // Дашборд шлёт Enter дважды: в окне «Update now» это запускало обновление вместо чата.
+    args.push("-c", "check_for_update_on_startup=false");
     if (projectAutomation) args.push("--approve-for-me");
     else args.push("-a", "on-request");
     if (model) args.push("-m", model);
